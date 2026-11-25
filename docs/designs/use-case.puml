@@ -1,0 +1,73 @@
+@startuml use-case
+title PayLink — Use Cases (simplified)
+left to right direction
+skinparam shadowing false
+
+actor Customer
+actor Agent
+actor "Support Employee" as Support
+actor Admin
+actor Biller <<external>>
+actor "Notification Provider" as NP <<external>>
+actor "Settlement Source" as SS <<external>>
+
+rectangle PayLink {
+  usecase "Register" as Register
+  usecase "Upgrade Verification" as Upgrade
+  usecase "View Wallet and History" as Wallet
+  usecase "Top Up Wallet" as TopUp
+  usecase "View Billers / Services" as Billers
+  usecase "Run Bill Inquiry" as Inquiry
+  usecase "Pay Bill" as Pay
+  usecase "Pay on Behalf of Customer" as PayAgent
+  usecase "Resolve Unknown Payment\n(retry / callback)" as Resolve
+  usecase "Send Notification" as Notify
+  usecase "Request Refund" as ReqRefund
+  usecase "Approve / Decline Refund" as Approve
+  usecase "Search Payment History" as Search
+  usecase "Block / Unblock Account" as Block
+  usecase "Configure Billers / Services" as CfgBillers
+  usecase "Configure Fees / Limits" as CfgFees
+  usecase "View Daily Totals" as Totals
+  usecase "View Audit Records" as Audit
+  usecase "Generate Reconciliation Report" as Recon
+}
+
+Customer --> Register
+Customer --> Wallet
+Customer --> TopUp
+Customer --> Billers
+Customer --> Inquiry
+Customer --> Pay
+Customer --> ReqRefund
+
+Agent --> PayAgent
+Agent --> TopUp
+
+Support --> Upgrade
+Support --> Search
+Support --> Block
+Support --> Approve
+Support --> Recon
+
+Admin --> Upgrade
+Admin --> CfgBillers
+Admin --> CfgFees
+Admin --> Totals
+Admin --> Audit
+
+Biller --> Inquiry
+Biller --> Pay
+NP --> Notify
+SS --> Recon
+
+Pay ..> Notify : <<include>>
+PayAgent .> Pay : <<extend>>\n[agent pays]
+Resolve .> Pay : <<extend>>\n[timeout / async biller]
+
+note bottom of Pay
+  Inquiry is a separate earlier step, so it is not included.
+  Authentication is supporting (D-05) and not drawn.
+  Retry timer and nightly job are internal schedulers.
+end note
+@enduml

@@ -1,0 +1,181 @@
+@startuml class-diagram
+title PayLink — Domain Class Diagram (simplified)
+skinparam classAttributeIconSize 0
+skinparam shadowing false
+hide empty members
+
+abstract class User {
+  id
+  phoneNumber
+  fullName
+}
+class Customer {
+  verificationLevel : BASIC | VERIFIED
+  blockedUntil
+}
+class Agent
+class SupportEmployee
+class Admin
+User <|-- Customer
+User <|-- Agent
+User <|-- SupportEmployee
+User <|-- Admin
+
+class Wallet {
+  availableBalance() : Money
+  heldBalance() : Money
+}
+class LedgerEntry <<immutable>> {
+  type : TOP_UP | HOLD | RELEASE | CAPTURE | COMMISSION | REFUND
+  bucket : AVAILABLE | HELD
+  amount : Money (signed)
+  reason
+  createdAt
+}
+class Hold {
+  amount : Money
+  status : ACTIVE | RELEASED | CAPTURED
+}
+Customer "1" -- "1" Wallet
+Agent "1" -- "1" Wallet
+Wallet "1" *-- "0..*" LedgerEntry
+Wallet "1" -- "0..*" Hold
+note bottom of Wallet
+  No stored balance: balances = SUM of ledger entries.
+  PayLink's own wallet receives fee income.
+end note
+
+class Biller {
+  code : ELECTROCO | AQUACO | TOPUPNET | NETCO
+  status : ACTIVE | DISABLED
+}
+class BillerService {
+  name
+  inputFields
+  minAmount
+  maxAmount
+}
+Biller "1" *-- "1..*" BillerService
+
+class Payment <<aggregate root>> {
+  reference
+  idempotencyKey
+  amount : Money
+  fee : Money
+  total : Money
+  status : PaymentStatus
+  createdAt
+  updatedAt
+}
+enum PaymentStatus {
+  INITIATED
+  FUNDS_HELD
+  SENT_TO_BILLER
+  COMPLETED
+  FAILED
+  UNKNOWN
+  REJECTED
+  REFUNDED
+}
+interface PaymentState <<State>> {
+  allowed transitions only
+}
+class IdempotencyRecord {
+  key
+  requestHash
+}
+class PaymentEvent {
+  fromStatus
+  toStatus
+  detail
+  occurredAt
+}
+class Refund {
+  type : FAILED_RELEASE | CUSTOMER_REQUEST
+  status : PENDING | APPROVED | DECLINED
+}
+class Commission {
+  rate : 0.40
+  amount : Money
+}
+Payment "0..*" --> "1" Customer : charged to
+Payment "0..*" --> "0..1" Agent : paid by
+Payment "0..*" --> "1" BillerService
+Payment "1" -- "0..1" Hold
+Payment "1" -- "1" IdempotencyRecord
+Payment "1" *-- "0..*" PaymentEvent
+Payment "1" -- "0..*" Refund
+Payment "1" -- "0..1" Commission
+Payment ..> PaymentStatus
+Payment o-- PaymentState
+Commission "0..*" --> "1" Agent
+
+interface BillerAdapter <<Adapter>> {
+  inquire()
+  pay()
+  queryStatus()
+}
+class ElectroCoAdapter
+class AquaCoAdapter
+class TopUpNetAdapter
+class BillerAdapterFactory <<Factory>>
+BillerAdapter <|.. ElectroCoAdapter
+BillerAdapter <|.. AquaCoAdapter
+BillerAdapter <|.. TopUpNetAdapter
+BillerAdapterFactory ..> BillerAdapter
+BillerAdapterFactory ..> Biller
+
+interface FeeStrategy <<Strategy>> {
+  calculate(amount) : Money
+}
+class FixedFee
+class PercentageFee
+class TieredFee
+FeeStrategy <|.. FixedFee
+FeeStrategy <|.. PercentageFee
+FeeStrategy <|.. TieredFee
+BillerService ..> FeeStrategy : fee rule
+
+abstract class FraudCheck <<Chain of Responsibility>> {
+  next
+  check(payment)
+}
+class "BlockedAccount / Velocity /\nSingleLimit / DailyLimit" as Rules
+FraudCheck <|-- Rules
+
+class Notification <<Observer of payment events>> {
+  channel : SMS | EMAIL | PUSH
+  status : PENDING | SENT | UNDELIVERED
+  attempts
+}
+Payment "1" -- "0..*" Notification
+
+class AuditRecord <<immutable>> {
+  who
+  when
+  why
+  action
+}
+AuditRecord "0..*" --> "0..1" LedgerEntry
+
+class SettlementFile {
+  businessDate
+}
+class SettlementRecord {
+  paymentReference
+  amount
+}
+class ReconciliationItem {
+  difference : SETTLED_BUT_FAILED | UNKNOWN_TO_PAYLINK |\nAMOUNT_MISMATCH | MISSING_FROM_FILE
+  reviewStatus
+}
+Biller "1" -- "0..*" SettlementFile
+SettlementFile "1" *-- "0..*" SettlementRecord
+SettlementFile "1" -- "0..*" ReconciliationItem
+ReconciliationItem "0..*" --> "0..1" Payment
+
+note as N
+  Command pattern: ReQueryCommand (+1, +5, +15 min) re-queries Unknown payments.
+  Money = exact decimal (never float).
+end note
+@enduml

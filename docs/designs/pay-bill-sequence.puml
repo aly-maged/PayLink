@@ -1,0 +1,74 @@
+@startuml pay-bill-sequence
+title PayLink — Pay a Bill (simplified)
+skinparam shadowing false
+autonumber
+
+actor Customer
+participant "Payment API" as API
+participant "Payment Processing" as PP
+participant "Fraud Checks" as FR
+participant "Fees" as FEE
+participant "Wallet + Ledger" as W
+participant "Biller Integration\n(Factory + Adapter)" as BI
+actor Biller
+participant "Notifications" as N
+participant "Audit" as A
+
+Customer -> API : pay (Idempotency-Key, service, inputs, amount)
+API -> PP : pay(request)
+
+alt same Idempotency-Key already used
+  PP --> Customer : original result (no new charge)
+else new request
+  PP -> PP : create Payment [INITIATED]
+  PP -> FEE : quote(amount)
+  FEE --> PP : fee, total
+  PP -> FR : check(blocked, velocity, limits)
+  alt a check fails
+    PP -> PP : [REJECTED]
+    PP --> Customer : Rejected + reason
+  else checks pass
+    PP -> W : placeHold(total)
+    note right of W
+      One transaction: lock wallet row, check
+      SUM(ledger) >= total, write hold entries.
+      Concurrent payments are serialised, so
+      the balance never goes negative.
+    end note
+    W -> A : record(who, when, why)
+    alt insufficient funds
+      PP -> PP : [REJECTED]
+      PP --> Customer : Rejected
+    else hold placed
+      PP -> PP : [FUNDS_HELD]
+      PP -> BI : submit(payment)
+      PP -> PP : [SENT_TO_BILLER]
+      BI -> Biller : pay(reference, amount)
+      alt Biller confirms
+        PP -> W : capture hold (fee income)
+        W -> A : record
+        opt paid by agent
+          PP -> W : credit commission (40% of fee)
+        end
+        PP -> PP : [COMPLETED]
+        PP ->> N : PaymentCompleted -> SMS + push
+        PP --> Customer : Completed
+      else Biller refuses
+        PP -> PP : [FAILED]
+        PP -> W : release hold (see refund diagram)
+        PP -> PP : [REFUNDED]
+        PP ->> N : PaymentFailed -> SMS + push
+        PP --> Customer : Failed + reason
+      else no answer in 10 s (or TopUpNet "accepted")
+        PP -> PP : [UNKNOWN] (TopUpNet: stays SENT_TO_BILLER)
+        note right of PP
+          Funds stay HELD, never auto-refunded.
+          Re-queried at +1, +5, +15 min, then
+          resolved by callback or reconciliation.
+        end note
+        PP --> Customer : being processed
+      end
+    end
+  end
+end
+@enduml

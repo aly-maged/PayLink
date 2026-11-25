@@ -1,0 +1,61 @@
+@startuml payment-state
+title PayLink — Payment State Machine (brief section 2.5, FR-11)
+skinparam shadowing false
+hide empty description
+
+[*] --> Initiated : payment created\n(idempotency key accepted)
+
+Initiated --> FundsHeld : fraud checks pass AND\nwallet has enough funds\n/ place hold (ledger)
+Initiated --> Rejected : fraud check fails OR\nfunds insufficient
+
+FundsHeld --> SentToBiller : request sent to biller\n(reference included)
+
+SentToBiller --> Completed : biller confirms\n/ capture hold, fee income,\ncommission (if agent), notify
+SentToBiller --> Failed : biller refuses\n/ notify with reason
+SentToBiller --> Unknown : no answer within timeout\n(10 s, live billers)\n/ funds stay held
+SentToBiller --> SentToBiller : TopUpNet replies "accepted"\n/ wait for callback
+
+state Unknown {
+  [*] --> AwaitingRequery1
+  AwaitingRequery1 --> AwaitingRequery2 : re-query #1 at +1 min:\nno definitive answer
+  AwaitingRequery2 --> AwaitingRequery3 : re-query #2 at +5 min:\nno definitive answer
+  AwaitingRequery3 --> AwaitingReconciliation : re-query #3 at +15 min:\nno definitive answer
+}
+note right of Unknown
+  Funds remain HELD for the whole time.
+  Retries are ReQueryCommands counted from entering Unknown (D-10).
+  After the 3 retries the payment WAITS for reconciliation
+  (AwaitingReconciliation). It is NEVER refunded automatically.
+end note
+
+Unknown --> Completed : biller later confirms\n(callback, re-query or settlement file)
+Unknown --> Failed : biller later refuses, OR\nreconciliation finds no payment at biller
+
+Failed --> Refunded : hold released to wallet\n(automatic, FR-12)
+
+Completed --> [*]
+Rejected --> [*]
+Refunded --> [*]
+
+Completed : FINAL
+Completed : duplicate confirmation / callback -> ignored + logged
+Completed : (no second completion, no second ledger entry)
+Completed : customer refund (FR-27) does NOT change state:
+Completed : separate Refund record + ledger entries (D-01)
+Rejected : FINAL (no hold was created)
+Refunded : FINAL
+Refunded : only reached from Failed
+Failed : hold still ACTIVE until Refunded
+Failed : late "success" callback -> no transition,
+Failed : logged + flagged for support (D-24)
+FundsHeld : Hold ACTIVE, funds moved AVAILABLE -> HELD
+SentToBiller : Hold ACTIVE
+
+note bottom
+  Allowed transitions are exactly the table in brief 2.5 (9 rows).
+  Anything else (e.g. Failed -> Completed, Completed -> Refunded,
+  Unknown -> Refunded, FundsHeld -> Completed) throws
+  InvalidTransitionException and is logged as a PaymentEvent.
+  Pattern: STATE (PaymentState classes, one per node).
+end note
+@enduml

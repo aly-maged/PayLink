@@ -1,0 +1,207 @@
+@startuml er-diagram
+title PayLink — ER Diagram (simplified, 19 tables)
+skinparam shadowing false
+skinparam linetype ortho
+hide circle
+' Money columns are numeric(19,2). Enum-like columns are varchar with CHECK.
+
+entity users {
+  * id : uuid <<PK>>
+  --
+  * role : CUSTOMER | AGENT | SUPPORT | ADMIN
+  * phone_number : <<UNIQUE>>
+  * full_name
+  verification_level : BASIC | VERIFIED
+  blocked_until : timestamptz
+}
+entity wallets {
+  * id : uuid <<PK>>
+  --
+  user_id : uuid <<FK, UNIQUE; null = PayLink wallet>>
+  * currency : 'EGP'
+}
+entity ledger_entries {
+  * id : uuid <<PK>>
+  --
+  * wallet_id : <<FK>>
+  payment_id : <<FK>>
+  * type : TOP_UP | HOLD | RELEASE | CAPTURE | COMMISSION | REFUND
+  * bucket : AVAILABLE | HELD
+  * amount : numeric(19,2) <<signed>>
+  * reason
+  * created_at
+}
+entity holds {
+  * id : uuid <<PK>>
+  --
+  * wallet_id : <<FK>>
+  * payment_id : <<FK, UNIQUE>>
+  * amount : numeric(19,2)
+  * status : ACTIVE | RELEASED | CAPTURED
+}
+entity billers {
+  * id : uuid <<PK>>
+  --
+  * code : <<UNIQUE>>
+  * name
+  * adapter_key
+  * status : ACTIVE | DISABLED
+}
+entity biller_services {
+  * id : uuid <<PK>>
+  --
+  * biller_id : <<FK>>
+  * name
+  * input_fields : jsonb
+  * min_amount : numeric(19,2)
+  * max_amount : numeric(19,2)
+  * status : ACTIVE | DISABLED
+}
+entity payments {
+  * id : uuid <<PK>>
+  --
+  * reference : <<UNIQUE>>
+  * customer_id : <<FK users>>
+  agent_id : <<FK users>>
+  * service_id : <<FK>>
+  * amount : numeric(19,2)
+  * fee_amount : numeric(19,2)
+  * total_amount : numeric(19,2) <<= amount + fee>>
+  * status : INITIATED | FUNDS_HELD | SENT_TO_BILLER |\nCOMPLETED | FAILED | UNKNOWN | REJECTED | REFUNDED
+  retry_count : 0..3
+  next_retry_at : timestamptz
+  * created_at
+  * updated_at
+}
+entity idempotency_records {
+  * id : uuid <<PK>>
+  --
+  * requester_id : <<FK users>>
+  * idempotency_key
+  * request_hash
+  * payment_id : <<FK, UNIQUE>>
+  --
+  UNIQUE (requester_id, idempotency_key)
+}
+entity payment_events {
+  * id : uuid <<PK>>
+  --
+  * payment_id : <<FK>>
+  * event_type
+  from_status
+  to_status
+  detail
+  * occurred_at
+}
+entity refunds {
+  * id : uuid <<PK>>
+  --
+  * payment_id : <<FK>>
+  * type : FAILED_RELEASE | CUSTOMER_REQUEST
+  * status : PENDING | APPROVED | DECLINED
+  * amount : numeric(19,2)
+  decided_by : <<FK users>>
+  --
+  UNIQUE (payment_id) WHERE status <> 'DECLINED'
+}
+entity fee_rules {
+  * id : uuid <<PK>>
+  --
+  * service_id : <<FK>>
+  * strategy : FIXED | PERCENTAGE | TIERED
+  fixed_fee, percentage, minimum_fee : numeric
+  tier_threshold, tier_low_fee, tier_high_fee : numeric
+}
+entity fee_promotions {
+  * id : uuid <<PK>>
+  --
+  * biller_id : <<FK>>
+  * start_date
+  * end_date
+}
+entity limit_settings {
+  * id : uuid <<PK>>
+  --
+  * kind : DAILY | SINGLE_MIN | SINGLE_MAX
+  verification_level
+  * value : numeric(19,2)
+}
+entity commissions {
+  * id : uuid <<PK>>
+  --
+  * payment_id : <<FK, UNIQUE>>
+  * agent_id : <<FK users>>
+  * rate : 0.4000
+  * amount : numeric(19,2)
+}
+entity notifications {
+  * id : uuid <<PK>>
+  --
+  * user_id : <<FK>>
+  payment_id : <<FK>>
+  * channel : SMS | EMAIL | PUSH
+  * template_code
+  * status : PENDING | SENT | UNDELIVERED
+  * attempt_count : max 4
+}
+entity audit_logs {
+  * id : uuid <<PK>>
+  --
+  * who : actor user or system component
+  * when : timestamptz
+  * why
+  * action
+  entity_type, entity_id
+  ledger_entry_id : <<FK>>
+}
+entity settlement_files {
+  * id : uuid <<PK>>
+  --
+  * biller_id : <<FK>>
+  * business_date
+}
+entity settlement_records {
+  * id : uuid <<PK>>
+  --
+  * settlement_file_id : <<FK>>
+  * payment_reference
+  * amount : numeric(19,2)
+}
+entity reconciliation_items {
+  * id : uuid <<PK>>
+  --
+  * settlement_file_id : <<FK>>
+  payment_id : <<FK>>
+  * difference_type
+  * review_status : OPEN | REVIEWED
+}
+
+users ||--o| wallets
+wallets ||--o{ ledger_entries
+wallets ||--o{ holds
+payments ||--o| holds
+payments ||--o{ ledger_entries
+billers ||--|{ biller_services
+biller_services ||--o| fee_rules
+billers ||--o{ fee_promotions
+users ||--o{ payments : customer
+users |o--o{ payments : agent
+biller_services ||--o{ payments
+payments ||--|| idempotency_records
+payments ||--o{ payment_events
+payments ||--o{ refunds
+payments ||--o| commissions
+payments |o--o{ notifications
+users ||--o{ notifications
+ledger_entries ||--o{ audit_logs
+billers ||--o{ settlement_files
+settlement_files ||--o{ settlement_records
+settlement_files ||--o{ reconciliation_items
+payments |o--o{ reconciliation_items
+
+note bottom of audit_logs
+  Ledger, payment_events and audit_logs are insert-only.
+  No balance column: balances = SUM(ledger_entries).
+  No negative balance: lock wallet row, check SUM, insert, one transaction.
+end note
+@enduml
