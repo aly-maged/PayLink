@@ -1,6 +1,43 @@
 @PayLink.Api_HostAddress = http://localhost:5100
 
-GET {{PayLink.Api_HostAddress}}/weatherforecast/
+GET {{PayLink.Api_HostAddress}}/
 Accept: application/json
 
-###
+### Create a basic customer and EGP wallet
+POST {{PayLink.Api_HostAddress}}/api/accounts
+Content-Type: application/json
+
+{
+  "fullName": "Sara Hassan",
+  "phoneNumber": "+201000000001"
+}
+
+### Replace the wallet ID with the ID returned above
+@walletId = 00000000-0000-0000-0000-000000000000
+
+GET {{PayLink.Api_HostAddress}}/api/wallets/{{walletId}}
+Accept: application/json
+
+### Simulated card top-up
+POST {{PayLink.Api_HostAddress}}/api/wallets/{{walletId}}/top-ups
+Content-Type: application/json
+
+{
+  "amount": 500.00,
+  "method": "SIMULATED_CARD",
+  "agentId": null
+}
+
+### Agent cash top-up — replace with an existing AGENT user ID
+POST {{PayLink.Api_HostAddress}}/api/wallets/{{walletId}}/top-ups
+Content-Type: application/json
+
+{
+  "amount": 200.00,
+  "method": "AGENT_CASH",
+  "agentId": "00000000-0000-0000-0000-000000000000"
+}
+
+### Wallet ledger
+GET {{PayLink.Api_HostAddress}}/api/wallets/{{walletId}}/ledger
+Accept: application/json
