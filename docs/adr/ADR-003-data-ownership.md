@@ -1,0 +1,50 @@
+# ADR-003: Module Data Ownership
+
+- **Status:** Proposed for team approval
+- **Date:** 11 December 2026
+
+## Context
+
+The Phase 1 ER diagram contains 19 proposed entities. Phase 2 requires clear module interfaces and an architecture decision about data ownership. The project currently has no database migrations or implemented repositories, so ownership must be established before persistence code is written.
+
+## Options considered
+
+### Option A — Any module may read/write any table in the shared database
+
+**Advantages:** Quick to prototype and simple to query across the whole schema.  
+**Disadvantages:** Creates hidden coupling, allows modules to bypass business rules, and makes later service extraction difficult.
+
+### Option B — Logical ownership by module in one PostgreSQL database (selected initially)
+
+**Advantages:** Keeps one database operationally simple while enforcing clear ownership through repositories/interfaces and code boundaries. Supports later schema/service extraction.  
+**Disadvantages:** Requires discipline; database constraints and cross-module reporting queries need explicit design.
+
+### Option C — Separate database per module immediately
+
+**Advantages:** Stronger physical isolation and independent evolution.  
+**Disadvantages:** Adds distributed consistency and deployment complexity before the core workflows exist.
+
+## Decision
+
+Use **logical data ownership in one PostgreSQL database initially**. Each module owns writes to its entities and exposes application-level operations to other modules. Other modules must not directly update its tables. Physical database separation can be reconsidered for Notifications/Reconciliation if the service evolution requires it.
+
+## Proposed ownership map
+
+| Module | Owned entities in the Phase 1 ER diagram |
+|---|---|
+| Accounts & Wallet | `users`, `wallets`, `ledger_entries`, `holds`, `audit_logs` |
+| Biller Catalog | `billers`, `biller_services` |
+| Payment Processing | `payments`, `idempotency_records`, `payment_events`, `refunds` |
+| Fees & Commissions | `fee_rules`, `fee_promotions`, `limit_settings`, `commissions` |
+| Notifications | `notifications` |
+| Reconciliation | `settlement_files`, `settlement_records`, `reconciliation_items` |
+| Biller Integration | Owns adapter configuration/secrets and protocol-specific client behavior; it should not own wallet/payment business records. |
+
+This map is a proposed logical ownership assignment based on the existing ER diagram. Confirm it against the complete requirements and instructor feedback before migrations are created.
+
+## Consequences
+
+- Cross-module writes occur through the owning module's application interface.
+- Database foreign keys may connect module-owned tables, but they do not grant another module permission to update those records.
+- Audit records must be created for every money movement with actor/system, timestamp and reason.
+- If a module is extracted, its data contract and migration strategy must be documented separately.

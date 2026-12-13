@@ -276,3 +276,84 @@ The official prompt-log condition asks for two cases in which an AI's first answ
 - Record the actual date, author, and AI model when documenting prompts that are genuinely used.
 - The two correction examples above are explicitly labelled illustrative reconstructions, not verified historical interactions. Replace them with genuine team examples before claiming that the two-real-corrections condition has been met.
 
+
+---
+
+## Phase 2 – 11 December 2026: Repository and Architecture Review
+
+### Prompt 1 – Inspect the Existing Phase 1 Repository
+
+**Tool:** ChatGPT (repository inspection)
+
+**Task:** Inspect the supplied PayLink repository and compare the actual source tree with the Phase 2 requirements. Report existing projects, endpoints, tests, database artifacts, Docker configuration and CI workflow. Do not claim a feature exists merely because it appears in a design diagram.
+
+**Result:** Added `docs/PHASE2_GAP_ANALYSIS.md`. The review found one .NET 10 API project, one API test project, two implemented endpoints (`/` and `/db-test`), one API smoke test, a 19-entity ER diagram, an API + PostgreSQL Compose setup, and a basic build/format/test workflow. No business modules, migrations, mock biller services, broker, coverage reporting or deployment workflow were found in the reviewed source tree.
+
+**Critique / limitations:** The review was static. The environment did not contain the .NET SDK, so restore/build/test and runtime checks could not be performed. Docker Compose startup was not verified. The local Git working tree already contained modified tracked files; those were not reset or included in this documentation task.
+
+### Prompt 2 – Compare Architecture Styles
+
+**Tool:** ChatGPT
+
+**Task:** Compare a modular monolith with microservices for PayLink, taking into account the brief's requirement to build the modular monolith first and later evolve Notifications and Reconciliation. Include performance, availability, modifiability, trade-offs and consequences.
+
+**Result:** Added proposed `docs/adr/ADR-001-architecture-style.md` and `docs/architecture/phase2-modules.puml`.
+
+**Critique:** ADR-001 is a proposed team decision and still requires team approval. The diagram is a target design, not a claim that these modules or the event bus have already been implemented.
+
+### Prompt 3 – Define Module Communication
+
+**Tool:** ChatGPT
+
+**Task:** Compare synchronous module calls with asynchronous event-driven communication. Preserve atomic wallet/payment decisions and move notification/reconciliation side effects off the critical payment path.
+
+**Result:** Added proposed `docs/adr/ADR-002-module-communication.md`.
+
+**Critique:** The exact broker, event transport and transactional-outbox implementation remain to be selected and implemented by the team. The ADR does not claim that an event bus currently exists.
+
+### Prompt 4 – Define Data Ownership
+
+**Tool:** ChatGPT
+
+**Task:** Assign logical ownership for the 19 entities in the Phase 1 ER diagram. Compare shared unrestricted table access, logical ownership in one database, and separate databases per module.
+
+**Result:** Added proposed `docs/adr/ADR-003-data-ownership.md` and `docs/database/PHASE2_DATABASE_REVIEW.md`.
+
+**Critique:** Ownership is a proposed boundary based on the current ER diagram. The team must validate it against all requirements before creating migrations. Biller Integration owns adapter behavior/configuration, not payment or wallet business records.
+
+### Prompt 5 – Review Database Readiness and Money-Safety Invariants
+
+**Tool:** ChatGPT
+
+**Task:** Inspect the ER diagram and identify what must be verified before creating PostgreSQL migrations. Focus on decimal money, ledger auditability, idempotency, concurrent wallet holds, callbacks, refunds and reconciliation.
+
+**Result:** Added `docs/database/PHASE2_DATABASE_REVIEW.md` with the 19-entity inventory, critical invariants, migration checklist and open questions.
+
+**Critique:** These are review findings and implementation checks, not database test results. No migration or schema was generated on this date.
+
+### AI suggestions rejected or constrained on 11 December
+
+1. **Do not create a fresh solution structure immediately.** The repository already has a solution and API project; adding duplicate projects before inspecting it would create unnecessary churn. Keep the current solution and add modules incrementally.
+2. **Do not claim the 19 ER entities are implemented tables.** They exist in a PlantUML design file, while no migrations/schema were found. Treat database implementation as outstanding.
+3. **Do not introduce microservices for every module immediately.** The brief explicitly says to build the modular monolith first. Evolve Notifications and Reconciliation later as required.
+4. **Do not refund an ElectroCo timeout automatically.** The required outcome is `Unknown` with funds held; resolve only after later confirmation/refusal/reconciliation.
+5. **Do not mark build/tests/Docker as passed without running them.** The environment lacked the .NET SDK, so verification is recorded as not executed.
+
+
+## Phase 2 — 13 December 2026: Accounts & Wallet vertical slice
+
+### Entry: implement account, wallet, ledger-based balance and top-up foundation
+**Prompt goal:** Implement the first Accounts & Wallet slice against the Phase 1 requirements and ERD: basic customer registration, one EGP wallet per customer, ledger-backed balance reads, simulated-card and agent-cash top-ups, audit records, and a PostgreSQL migration.
+
+**AI output applied:** Added minimal API endpoints, a wallet service using Npgsql transactions, an additive SQL migration, money validation unit tests, a test matrix, and endpoint documentation.
+
+**Human review / constraints:** Kept the work limited to account creation and top-ups. Did not implement payment holds, capture, refunds, authentication, real card processing, fees, or biller integration. Balance is calculated from ledger entries rather than stored as a mutable wallet balance. The wallet row is locked during a top-up to serialize writes. The new endpoints are explicitly development-only until authentication and wallet ownership authorization exist.
+
+**Rejected / deferred suggestions:**
+- Do not add a mutable `balance` column: it conflicts with the Phase 1 ledger-as-source-of-truth decision.
+- Do not integrate a real card provider: the current requirement calls for simulated card top-up.
+- Do not implement payment holds or refunds in this slice: these belong with Payment Processing and require payment lifecycle tests.
+- Do not add authentication scaffolding without selecting and documenting the project's identity approach; instead mark the current endpoints as non-production.
+- Do not claim test or coverage success without running the .NET SDK and PostgreSQL-backed tests.
+
+**Verification status:** Static source review only in this environment. `dotnet build`, `dotnet test`, and PostgreSQL integration checks remain to be run by the team.

@@ -1,0 +1,47 @@
+@startuml phase2-modules
+title PayLink Phase 2 — Proposed Module Boundaries
+skinparam componentStyle rectangle
+skinparam shadowing false
+
+package "PayLink Core — Modular Monolith" {
+  [API / Controllers] as API
+  [Accounts & Wallet] as Wallet
+  [Biller Catalog] as Catalog
+  [Payment Processing] as Payments
+  [Biller Integration] as Integration
+  [Fees & Commissions] as Fees
+  database "PostgreSQL" as DB
+
+  API --> Payments
+  API --> Wallet
+  API --> Catalog
+  Payments --> Wallet : hold / capture / release
+  Payments --> Catalog : validate service
+  Payments --> Fees : calculate fee
+  Payments --> Integration : submit payment
+  Wallet --> DB
+  Catalog --> DB
+  Payments --> DB
+  Fees --> DB
+}
+
+package "Asynchronous Components" {
+  queue "Event Bus / Message Broker" as Bus
+  [Notifications] as Notifications
+  [Reconciliation] as Reconciliation
+  Notifications --> Bus : consume payment events
+  Reconciliation --> Bus : consume payment / settlement events
+  Bus --> Notifications
+  Bus --> Reconciliation
+}
+
+package "External Mock Billers" {
+  [ElectroCo REST] as Electro
+  [AquaCo SOAP-style XML] as Aqua
+  [TopUpNet REST + Callback] as TopUp
+}
+Integration --> Electro
+Integration --> Aqua
+Integration --> TopUp
+Payments --> Bus : publish committed events
+@enduml
