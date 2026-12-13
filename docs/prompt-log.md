@@ -357,3 +357,23 @@ The official prompt-log condition asks for two cases in which an AI's first answ
 - Do not claim test or coverage success without running the .NET SDK and PostgreSQL-backed tests.
 
 **Verification status:** Static source review only in this environment. `dotnet build`, `dotnet test`, and PostgreSQL integration checks remain to be run by the team.
+
+
+## Phase 2 — 14 December 2026: payment state machine, schema migration 002, biller catalog
+
+### Entry: TDD #1 payment state machine, migration 002, catalog endpoints, compose/CI baseline
+**Prompt goal:** Follow the Day 14 plan: migration 002 to reach 10 or more tables; the payment state machine (State pattern, all transitions of brief 2.5, illegal ones rejected) written test-first; biller catalog endpoints (FR-6, FR-7); migrations applied automatically in compose; coverage in CI; fix the stale ".NET 10" step name; review the three ADRs.
+
+**AI output applied:** `Payments/` (enum, 8 State classes, `Payment` aggregate, `InvalidTransitionException`) with an exhaustive status-by-trigger test; `migrations/002_payments_catalog_fees.sql` (12 tables, 16 in total) and `migrations/run.sh`; `Catalog/` service, validator and 10 endpoints with integration tests; `AuditWriter`; compose `migrate` service; CI with a PostgreSQL service and coverage report.
+
+**Human review / constraints:** Tests were written before the implementation and run red (compile failure) before green. Migration 002 was run twice and with deliberate bad rows against a real PostgreSQL 16 (bad total, bad status, second system wallet, duplicate refund, orphan ledger payment id): each was rejected. A mutation (allowing Unknown to Refunded) was caught by two tests.
+
+**Rejected / fixed suggestions:**
+- Fixed: the first catalog draft inserted into `audit_logs` directly, which breaks ADR-003 (a module must not write another module's table). Replaced with one shared `AuditWriter` and amended ADR-003 to say so.
+- Fixed: `GET /api/wallets/{id}` would crash on the new system wallet because its `user_id` is NULL; the response now allows a null user id.
+- Rejected: adding a `SentToBiller` to `SentToBiller` self-transition for TopUpNet's "accepted" reply. It is not in the brief 2.5 table; "accepted" means no state change.
+- Rejected: seeding NetCo as ACTIVE. It has no adapter and is optional in the brief, so it is seeded DISABLED.
+- Rejected: adding OpenAPI today. It was planned for Thursday and could not be checked here; deferred.
+- Changed pre-emptively: a collection-expression argument to `Assert.Equal` can be ambiguous between overloads; replaced with an explicit array.
+
+**Verification status:** In the AI sandbox NuGet was unreachable, so `dotnet test` with the real xunit and Npgsql packages was NOT run. Domain tests (117) ran against a minimal xunit shim; the API compiled against an Npgsql signature stub; the catalog SQL was run by hand in psql. The team must run `dotnet test` with `PAYLINK_TEST_DB` set and confirm CI is green before merging.
