@@ -9,18 +9,20 @@ public sealed class CatalogService(NpgsqlDataSource dataSource)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    private const string SelectBillersSql = """
+    // The service-status filter belongs in the JOIN, not the WHERE: a biller whose services are all disabled
+    // must still be returned (with an empty service list), not vanish.
+    private static string SelectBillersSql(bool includeDisabled) => $"""
         SELECT b.id, b.code, b.name, b.adapter_key, b.status,
                s.id, s.code, s.name, s.input_fields::text, s.min_amount, s.max_amount, s.status
         FROM billers b
-        LEFT JOIN biller_services s ON s.biller_id = b.id
+        LEFT JOIN biller_services s ON s.biller_id = b.id{(includeDisabled ? "" : " AND s.status = 'ACTIVE'")}
         """;
 
     /// <summary>All billers with their services. Customers see only active ones; admins see everything.</summary>
     public async Task<IReadOnlyList<BillerResponse>> ListBillersAsync(bool includeDisabled, CancellationToken cancellationToken)
     {
-        var sql = SelectBillersSql
-            + (includeDisabled ? "" : " WHERE b.status = 'ACTIVE' AND (s.id IS NULL OR s.status = 'ACTIVE')")
+        var sql = SelectBillersSql(includeDisabled)
+            + (includeDisabled ? "" : " WHERE b.status = 'ACTIVE'")
             + " ORDER BY b.name, s.name;";
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
@@ -29,9 +31,9 @@ public sealed class CatalogService(NpgsqlDataSource dataSource)
 
     public async Task<BillerResponse?> GetBillerAsync(Guid billerId, bool includeDisabled, CancellationToken cancellationToken)
     {
-        var sql = SelectBillersSql
+        var sql = SelectBillersSql(includeDisabled)
             + " WHERE b.id = @id"
-            + (includeDisabled ? "" : " AND b.status = 'ACTIVE' AND (s.id IS NULL OR s.status = 'ACTIVE')")
+            + (includeDisabled ? "" : " AND b.status = 'ACTIVE'")
             + " ORDER BY s.name;";
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);

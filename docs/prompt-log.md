@@ -374,6 +374,7 @@ The official prompt-log condition asks for two cases in which an AI's first answ
 - Rejected: adding a `SentToBiller` to `SentToBiller` self-transition for TopUpNet's "accepted" reply. It is not in the brief 2.5 table; "accepted" means no state change.
 - Rejected: seeding NetCo as ACTIVE. It has no adapter and is optional in the brief, so it is seeded DISABLED.
 - Rejected: adding OpenAPI today. It was planned for Thursday and could not be checked here; deferred.
+- Fixed (found by CI): the public biller query filtered service status in `WHERE`, so a biller whose only service was disabled returned 404 instead of an empty service list. Moved the filter into the `LEFT JOIN`. My earlier hand-run SQL only covered billers with active services, so it missed this case.
 - Changed pre-emptively: a collection-expression argument to `Assert.Equal` can be ambiguous between overloads; replaced with an explicit array.
 
-**Verification status:** In the AI sandbox NuGet was unreachable, so `dotnet test` with the real xunit and Npgsql packages was NOT run. Domain tests (117) ran against a minimal xunit shim; the API compiled against an Npgsql signature stub; the catalog SQL was run by hand in psql. The team must run `dotnet test` with `PAYLINK_TEST_DB` set and confirm CI is green before merging.
+**Verification status (initial):** In the AI sandbox NuGet was unreachable, so `dotnet test` with the real xunit and Npgsql packages was NOT run. Domain tests (117) ran against a minimal xunit shim; the API compiled against an Npgsql signature stub; the catalog SQL was run by hand in psql. The team must run `dotnet test` with `PAYLINK_TEST_DB` set and confirm CI is green before merging.
