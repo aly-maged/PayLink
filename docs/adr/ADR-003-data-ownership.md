@@ -1,11 +1,11 @@
 # ADR-003: Module Data Ownership
 
-- **Status:** Accepted (team, 14 December 2026)
-- **Date:** 11 December 2026 (accepted and amended 14 December 2026)
+- **Status:** Proposed for team approval
+- **Date:** 11 December 2026
 
 ## Context
 
-The Phase 1 ER diagram contains 19 proposed entities. Phase 2 requires clear module interfaces and an architecture decision about data ownership. Migrations `001` and `002` now create 16 of the 19 tables; the three reconciliation tables arrive with the Reconciliation module (migration `003`).
+The Phase 1 ER diagram contains 19 proposed entities. Phase 2 requires clear module interfaces and an architecture decision about data ownership. The project currently has no database migrations or implemented repositories, so ownership must be established before persistence code is written.
 
 ## Options considered
 
@@ -32,8 +32,7 @@ Use **logical data ownership in one PostgreSQL database initially**. Each module
 
 | Module | Owned entities in the Phase 1 ER diagram |
 |---|---|
-| Accounts & Wallet | `users`, `wallets`, `ledger_entries`, `holds` |
-| Cross-cutting (append-only) | `audit_logs`: written only through `AuditWriter` (see amendment below) |
+| Accounts & Wallet | `users`, `wallets`, `ledger_entries`, `holds`, `audit_logs` |
 | Biller Catalog | `billers`, `biller_services` |
 | Payment Processing | `payments`, `idempotency_records`, `payment_events`, `refunds` |
 | Fees & Commissions | `fee_rules`, `fee_promotions`, `limit_settings`, `commissions` |
@@ -42,12 +41,6 @@ Use **logical data ownership in one PostgreSQL database initially**. Each module
 | Biller Integration | Owns adapter configuration/secrets and protocol-specific client behavior; it should not own wallet/payment business records. |
 
 This map is a proposed logical ownership assignment based on the existing ER diagram. Confirm it against the complete requirements and instructor feedback before migrations are created.
-
-## Amendment (14 December 2026): audit log is cross-cutting
-
-Every module must audit its money movements and admin actions (FR-25), so assigning `audit_logs` to one module would force the others to break the ownership rule. Decision: `audit_logs` is a shared, append-only table that is written **only** through `PayLink.Api.Audit.AuditWriter`, inside the caller's own database transaction. No module updates or deletes audit rows. The Biller Catalog uses it today; Accounts & Wallet's inline audit insert moves to it when wallet holds are added.
-
-Other reads stay allowed: for example the admin check reads `users.role` without owning `users`.
 
 ## Consequences
 

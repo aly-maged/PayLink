@@ -47,7 +47,7 @@ public sealed class WalletService(NpgsqlDataSource dataSource)
                    COALESCE(SUM(le.amount) FILTER (WHERE le.bucket = 'HELD'), 0)::numeric(19,2) AS held
             FROM wallets w
             LEFT JOIN ledger_entries le ON le.wallet_id = w.id
-            WHERE w.id = @wallet_id
+            WHERE w.id = @wallet_id AND w.user_id IS NOT NULL
             GROUP BY w.id, w.user_id, w.currency;
             """;
 
@@ -58,7 +58,7 @@ public sealed class WalletService(NpgsqlDataSource dataSource)
         if (!await reader.ReadAsync(cancellationToken)) return null;
 
         return new WalletBalanceResponse(
-            reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetGuid(1), reader.GetString(2),
+            reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
             reader.GetDecimal(3), reader.GetDecimal(4));
     }
 
@@ -79,7 +79,7 @@ public sealed class WalletService(NpgsqlDataSource dataSource)
 
         // Locking the wallet serializes concurrent money movements for this wallet.
         await using (var lockCommand = new NpgsqlCommand(
-            "SELECT id FROM wallets WHERE id = @wallet_id FOR UPDATE;", connection, transaction))
+            "SELECT id FROM wallets WHERE id = @wallet_id AND user_id IS NOT NULL FOR UPDATE;", connection, transaction))
         {
             lockCommand.Parameters.AddWithValue("wallet_id", walletId);
             var found = await lockCommand.ExecuteScalarAsync(cancellationToken);
@@ -131,7 +131,7 @@ public sealed class WalletService(NpgsqlDataSource dataSource)
     public async Task<IReadOnlyList<LedgerEntryResponse>?> GetLedgerAsync(Guid walletId, CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
-        await using (var exists = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM wallets WHERE id = @id);", connection))
+        await using (var exists = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM wallets WHERE id = @id AND user_id IS NOT NULL);", connection))
         {
             exists.Parameters.AddWithValue("id", walletId);
             if (!(bool)(await exists.ExecuteScalarAsync(cancellationToken) ?? false)) return null;

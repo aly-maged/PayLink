@@ -1,0 +1,867 @@
+From 6b0bd9fdf15143050987357a46e1cc0177c1bd82 Mon Sep 17 00:00:00 2001
+From: "PayLink Team (AI-assisted)" <team@paylink.local>
+Date: Mon, 14 Dec 2026 00:25:36 +0000
+Subject: [PATCH 10/12] feat(payments): wallet hold/release/capture, idempotent
+ payment creation, hard cases 1 and 4
+
+AI: Claude
+---
+ src/PayLink.Api/Billers/BillerCatalog.cs      |  25 +++
+ src/PayLink.Api/Payments/CairoCalendar.cs     |  18 ++
+ src/PayLink.Api/Payments/PaymentEndpoints.cs  |  39 ++++
+ src/PayLink.Api/Payments/PaymentModels.cs     |  26 +++
+ src/PayLink.Api/Payments/PaymentService.cs    | 197 ++++++++++++++++++
+ src/PayLink.Api/Program.cs                    |  17 ++
+ src/PayLink.Api/Wallets/CustomerAccounts.cs   |  48 +++++
+ src/PayLink.Api/Wallets/WalletLedger.cs       | 127 +++++++++++
+ src/PayLink.Api/Wallets/WalletService.cs      |   6 +-
+ src/PayLink.Api/appsettings.json              |  35 +++-
+ .../PayLink.Api.Tests/PaymentHardCaseTests.cs | 192 +++++++++++++++++
+ 11 files changed, 726 insertions(+), 4 deletions(-)
+ create mode 100644 src/PayLink.Api/Billers/BillerCatalog.cs
+ create mode 100644 src/PayLink.Api/Payments/CairoCalendar.cs
+ create mode 100644 src/PayLink.Api/Payments/PaymentEndpoints.cs
+ create mode 100644 src/PayLink.Api/Payments/PaymentModels.cs
+ create mode 100644 src/PayLink.Api/Payments/PaymentService.cs
+ create mode 100644 src/PayLink.Api/Wallets/CustomerAccounts.cs
+ create mode 100644 src/PayLink.Api/Wallets/WalletLedger.cs
+ create mode 100644 tests/PayLink.Api.Tests/PaymentHardCaseTests.cs
+
+diff --git a/src/PayLink.Api/Billers/BillerCatalog.cs b/src/PayLink.Api/Billers/BillerCatalog.cs
+new file mode 100644
+index 0000000..351c14e
+--- /dev/null
++++ b/src/PayLink.Api/Billers/BillerCatalog.cs
+@@ -0,0 +1,25 @@
++using Npgsql;
++
++namespace PayLink.Api.Billers;
++
++public sealed record PayableService(string BillerCode, string Category, decimal MinAmount, decimal MaxAmount, IReadOnlyList<string> RequiredFields);
++
++/// <summary>Read side of the Biller Catalog. The admin and list endpoints (FR-6, FR-7) are not built yet.</summary>
++public static class BillerCatalog
++{
++    public static async Task<PayableService?> FindActiveAsync(NpgsqlConnection connection,
++        NpgsqlTransaction transaction, Guid serviceId, CancellationToken cancellationToken)
++    {
++        await using var command = new NpgsqlCommand("""
++            SELECT b.code, s.category, s.min_amount, s.max_amount,
++                   ARRAY(SELECT f.name::text FROM service_fields f WHERE f.service_id = s.id AND f.required)
++            FROM biller_services s JOIN billers b ON b.id = s.biller_id
++            WHERE s.id = @id AND s.status = 'ACTIVE' AND b.status = 'ACTIVE';
++            """, connection, transaction);
++        command.Parameters.AddWithValue("id", serviceId);
++        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
++        if (!await reader.ReadAsync(cancellationToken)) return null;
++        return new PayableService(reader.GetString(0), reader.GetString(1), reader.GetDecimal(2),
++            reader.GetDecimal(3), reader.GetFieldValue<string[]>(4));
++    }
++}
+diff --git a/src/PayLink.Api/Payments/CairoCalendar.cs b/src/PayLink.Api/Payments/CairoCalendar.cs
+new file mode 100644
+index 0000000..08c92cf
+--- /dev/null
++++ b/src/PayLink.Api/Payments/CairoCalendar.cs
+@@ -0,0 +1,18 @@
++namespace PayLink.Api.Payments;
++
++/// <summary>Daily limits and promotions use the calendar day in Egypt (D-02).</summary>
++public static class CairoCalendar
++{
++    private static readonly TimeZoneInfo Zone = TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo");
++
++    public static DateOnly Day(DateTimeOffset instant) =>
++        DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(instant, Zone).DateTime);
++
++    public static DateTimeOffset StartOfDayUtc(DateTimeOffset instant)
++    {
++        var midnight = Day(instant).ToDateTime(TimeOnly.MinValue);
++        // Egypt's summer time starts at midnight, so on that date 00:00 does not exist.
++        if (Zone.IsInvalidTime(midnight)) midnight = midnight.AddHours(1);
++        return new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(midnight, Zone), TimeSpan.Zero);
++    }
++}
+diff --git a/src/PayLink.Api/Payments/PaymentEndpoints.cs b/src/PayLink.Api/Payments/PaymentEndpoints.cs
+new file mode 100644
+index 0000000..c6049de
+--- /dev/null
++++ b/src/PayLink.Api/Payments/PaymentEndpoints.cs
+@@ -0,0 +1,39 @@
++using Microsoft.AspNetCore.Mvc;
++
++namespace PayLink.Api.Payments;
++
++public static class PaymentEndpoints
++{
++    public static void MapPaymentEndpoints(this WebApplication app)
++    {
++        var payments = app.MapGroup("/api/payments").WithTags("Payments");
++
++        payments.MapPost("", async (PayRequest request, [FromHeader(Name = "Idempotency-Key")] string? key,
++            PaymentService service, HttpResponse response, CancellationToken cancellationToken) =>
++        {
++            try
++            {
++                var result = await service.PayAsync(request, key, cancellationToken);
++                if (result.Replayed) response.Headers["Idempotent-Replay"] = "true";
++                return Results.Created($"/api/payments/{result.Payment.PaymentId}", result.Payment);
++            }
++            catch (ArgumentException exception)
++            {
++                return Results.BadRequest(new { error = exception.Message });
++            }
++            catch (KeyNotFoundException exception)
++            {
++                return Results.NotFound(new { error = exception.Message });
++            }
++            catch (IdempotencyConflictException exception)
++            {
++                return Results.Conflict(new { error = exception.Message });
++            }
++        });
++
++        payments.MapGet("/{paymentId:guid}", async (Guid paymentId, PaymentService service, CancellationToken cancellationToken) =>
++            await service.GetAsync(paymentId, cancellationToken) is { } payment
++                ? Results.Ok(payment)
++                : Results.NotFound(new { error = "Payment was not found." }));
++    }
++}
+diff --git a/src/PayLink.Api/Payments/PaymentModels.cs b/src/PayLink.Api/Payments/PaymentModels.cs
+new file mode 100644
+index 0000000..b9d16fb
+--- /dev/null
++++ b/src/PayLink.Api/Payments/PaymentModels.cs
+@@ -0,0 +1,26 @@
++namespace PayLink.Api.Payments;
++
++public sealed record PayRequest(Guid CustomerId, Guid ServiceId, decimal Amount, Guid? AgentId, Dictionary<string, string>? Inputs);
++
++public sealed record PaymentResponse(Guid PaymentId, string Reference, string Status, decimal Amount, decimal Fee, decimal Total, string? Reason);
++
++public sealed record PayResult(PaymentResponse Payment, bool Replayed);
++
++public sealed class IdempotencyConflictException()
++    : InvalidOperationException("This idempotency key was already used for a different request.");
++
++public static class PaymentStatusCodes
++{
++    public static string ToCode(this PaymentStatus status) => status switch
++    {
++        PaymentStatus.Initiated => "INITIATED",
++        PaymentStatus.FundsHeld => "FUNDS_HELD",
++        PaymentStatus.SentToBiller => "SENT_TO_BILLER",
++        PaymentStatus.Completed => "COMPLETED",
++        PaymentStatus.Failed => "FAILED",
++        PaymentStatus.Unknown => "UNKNOWN",
++        PaymentStatus.Rejected => "REJECTED",
++        PaymentStatus.Refunded => "REFUNDED",
++        _ => throw new ArgumentOutOfRangeException(nameof(status)),
++    };
++}
+diff --git a/src/PayLink.Api/Payments/PaymentService.cs b/src/PayLink.Api/Payments/PaymentService.cs
+new file mode 100644
+index 0000000..647bc4d
+--- /dev/null
++++ b/src/PayLink.Api/Payments/PaymentService.cs
+@@ -0,0 +1,197 @@
++using System.Security.Cryptography;
++using System.Text;
++using System.Text.Json;
++using Microsoft.Extensions.Options;
++using Npgsql;
++using NpgsqlTypes;
++using PayLink.Api.Billers;
++using PayLink.Api.Fees;
++using PayLink.Api.Fraud;
++using PayLink.Api.Wallets;
++
++namespace PayLink.Api.Payments;
++
++public sealed class PaymentService(
++    NpgsqlDataSource dataSource,
++    WalletLedger ledger,
++    IOptionsSnapshot<FeeOptions> fees,
++    IOptionsSnapshot<LimitOptions> limits,
++    TimeProvider time)
++{
++    /// <summary>
++    /// Creates the payment and holds the money in one transaction. Locking the customer's wallet first
++    /// serialises that customer's requests, which covers duplicates (hard case 1) and races (hard case 4).
++    /// </summary>
++    public async Task<PayResult> PayAsync(PayRequest request, string? idempotencyKey, CancellationToken cancellationToken)
++    {
++        if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128)
++            throw new ArgumentException("An Idempotency-Key header of at most 128 characters is required.");
++        if (request.Amount <= 0 || request.Amount > 1_000_000_000m || decimal.Round(request.Amount, 2) != request.Amount)
++            throw new ArgumentException("Amount must be positive with no more than two decimal places.");
++
++        var inputs = request.Inputs ?? [];
++        var hash = Hash(request, inputs);
++
++        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
++        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
++
++        var account = await CustomerAccounts.LockAsync(connection, transaction, request.CustomerId, cancellationToken)
++            ?? throw new KeyNotFoundException("Customer was not found.");
++
++        if (await FindByKeyAsync(connection, transaction, request.CustomerId, idempotencyKey, cancellationToken) is { } original)
++        {
++            if (original.Hash != hash) throw new IdempotencyConflictException();
++            return new PayResult(original.Payment, Replayed: true);
++        }
++
++        var service = await BillerCatalog.FindActiveAsync(connection, transaction, request.ServiceId, cancellationToken)
++            ?? throw new ArgumentException("The service does not exist or is disabled.");
++        var missing = service.RequiredFields.Where(f => !inputs.TryGetValue(f, out var v) || string.IsNullOrWhiteSpace(v)).ToList();
++        if (missing.Count > 0) throw new ArgumentException($"Missing required fields: {string.Join(", ", missing)}.");
++        if (request.AgentId is { } agentId && !await IsAgentAsync(connection, transaction, agentId, cancellationToken))
++            throw new ArgumentException("AgentId does not belong to an agent.");
++
++        var now = time.GetUtcNow();
++        var fee = new FeeCalculator(fees.Value).Fee(service.BillerCode, service.Category, request.Amount, CairoCalendar.Day(now));
++        var total = request.Amount + fee;
++        var rules = limits.Value;
++        var (recent, paidToday) = await HistoryAsync(connection, transaction, request.CustomerId,
++            now.AddSeconds(-rules.VelocityWindowSeconds), CairoCalendar.StartOfDayUtc(now), cancellationToken);
++        var fraud = FraudChain.Build(rules).Check(new FraudContext(request.Amount, service.MinAmount, service.MaxAmount,
++            account.Verified, account.BlockedUntil, account.VelocityBlockedUntil, recent, paidToday, now));
++
++        var id = Guid.NewGuid();
++        var reference = $"PL-{id:N}";
++        await InsertAsync(connection, transaction, id, reference, request, inputs, fee, total, hash, idempotencyKey, now, cancellationToken);
++
++        if (fraud.BlockUntil is { } until)
++            await CustomerAccounts.BlockForVelocityAsync(connection, transaction, request.CustomerId, until, cancellationToken);
++
++        var reason = fraud.Reason;
++        if (fraud.Allowed && !await ledger.TryHoldAsync(connection, transaction, account.WalletId, id, total,
++                request.CustomerId.ToString(), cancellationToken))
++            reason = "insufficient funds";
++
++        var status = PaymentState.For(PaymentStatus.Initiated)
++            .On(reason is null ? PaymentEvent.ChecksPassed : PaymentEvent.ChecksFailed);
++        await SaveTransitionAsync(connection, transaction, id, PaymentStatus.Initiated, status, reason,
++            reason ?? "checks passed, funds held", now, cancellationToken);
++
++        await transaction.CommitAsync(cancellationToken);
++        return new PayResult(new PaymentResponse(id, reference, status.ToCode(), request.Amount, fee, total, reason), Replayed: false);
++    }
++
++    public async Task<PaymentResponse?> GetAsync(Guid paymentId, CancellationToken cancellationToken)
++    {
++        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
++        await using var command = new NpgsqlCommand("""
++            SELECT id, reference, status, amount, fee_amount, total_amount, failure_reason
++            FROM payments WHERE id = @id;
++            """, connection);
++        command.Parameters.AddWithValue("id", paymentId);
++        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
++        return await reader.ReadAsync(cancellationToken) ? Read(reader) : null;
++    }
++
++    private static PaymentResponse Read(NpgsqlDataReader reader) => new(
++        reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetDecimal(3),
++        reader.GetDecimal(4), reader.GetDecimal(5), reader.IsDBNull(6) ? null : reader.GetString(6));
++
++    private static string Hash(PayRequest request, Dictionary<string, string> inputs)
++    {
++        // Canonical form: 350 and 350.00, or reordered inputs, are the same request.
++        var canonical = JsonSerializer.Serialize(new
++        {
++            request.ServiceId,
++            request.AgentId,
++            Amount = request.Amount.ToString("F2", System.Globalization.CultureInfo.InvariantCulture),
++            Inputs = inputs.OrderBy(i => i.Key, StringComparer.Ordinal).Select(i => new[] { i.Key, i.Value }),
++        });
++        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
++    }
++
++    private static async Task<(string Hash, PaymentResponse Payment)?> FindByKeyAsync(NpgsqlConnection connection,
++        NpgsqlTransaction transaction, Guid requesterId, string key, CancellationToken cancellationToken)
++    {
++        await using var command = new NpgsqlCommand("""
++            SELECT p.id, p.reference, p.status, p.amount, p.fee_amount, p.total_amount, p.failure_reason, i.request_hash
++            FROM idempotency_records i JOIN payments p ON p.id = i.payment_id
++            WHERE i.requester_id = @requester AND i.idempotency_key = @key;
++            """, connection, transaction);
++        command.Parameters.AddWithValue("requester", requesterId);
++        command.Parameters.AddWithValue("key", key);
++        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
++        return await reader.ReadAsync(cancellationToken) ? (reader.GetString(7), Read(reader)) : null;
++    }
++
++    private static async Task<bool> IsAgentAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
++        Guid agentId, CancellationToken cancellationToken)
++    {
++        await using var command = new NpgsqlCommand(
++            "SELECT EXISTS (SELECT 1 FROM users WHERE id = @id AND role = 'AGENT');", connection, transaction);
++        command.Parameters.AddWithValue("id", agentId);
++        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
++    }
++
++    private static async Task<(int Recent, decimal PaidToday)> HistoryAsync(NpgsqlConnection connection,
++        NpgsqlTransaction transaction, Guid customerId, DateTimeOffset windowStart, DateTimeOffset dayStart,
++        CancellationToken cancellationToken)
++    {
++        await using var command = new NpgsqlCommand("""
++            SELECT COUNT(*) FILTER (WHERE created_at > @window),
++                   COALESCE(SUM(amount) FILTER (WHERE created_at >= @day
++                       AND status IN ('FUNDS_HELD','SENT_TO_BILLER','UNKNOWN','COMPLETED')), 0)
++            FROM payments WHERE customer_id = @customer;
++            """, connection, transaction);
++        command.Parameters.AddWithValue("window", windowStart.ToUniversalTime());
++        command.Parameters.AddWithValue("day", dayStart);
++        command.Parameters.AddWithValue("customer", customerId);
++        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
++        await reader.ReadAsync(cancellationToken);
++        return ((int)reader.GetInt64(0), reader.GetDecimal(1));
++    }
++
++    private static async Task InsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid id,
++        string reference, PayRequest request, Dictionary<string, string> inputs, decimal fee, decimal total,
++        string hash, string key, DateTimeOffset now, CancellationToken cancellationToken)
++    {
++        await using var command = new NpgsqlCommand("""
++            INSERT INTO payments (id, reference, customer_id, agent_id, service_id, inputs, amount, fee_amount,
++                                  total_amount, status, created_at, updated_at)
++            VALUES (@id, @reference, @customer, @agent, @service, @inputs, @amount, @fee, @total, 'INITIATED', @now, @now);
++            INSERT INTO idempotency_records (requester_id, idempotency_key, request_hash, payment_id)
++            VALUES (@customer, @key, @hash, @id);
++            """, connection, transaction);
++        command.Parameters.AddWithValue("id", id);
++        command.Parameters.AddWithValue("reference", reference);
++        command.Parameters.AddWithValue("customer", request.CustomerId);
++        command.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)request.AgentId ?? DBNull.Value);
++        command.Parameters.AddWithValue("service", request.ServiceId);
++        command.Parameters.AddWithValue("inputs", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(inputs));
++        command.Parameters.AddWithValue("amount", request.Amount);
++        command.Parameters.AddWithValue("fee", fee);
++        command.Parameters.AddWithValue("total", total);
++        command.Parameters.AddWithValue("now", now.ToUniversalTime());
++        command.Parameters.AddWithValue("key", key);
++        command.Parameters.AddWithValue("hash", hash);
++        await command.ExecuteNonQueryAsync(cancellationToken);
++    }
++
++    private static async Task SaveTransitionAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
++        Guid paymentId, PaymentStatus from, PaymentStatus to, string? failureReason, string cause,
++        DateTimeOffset now, CancellationToken cancellationToken)
++    {
++        await using var command = new NpgsqlCommand("""
++            UPDATE payments SET status = @to, failure_reason = @reason, updated_at = @now WHERE id = @id;
++            INSERT INTO payment_transitions (payment_id, from_status, to_status, cause, occurred_at)
++            VALUES (@id, @from, @to, @cause, @now);
++            """, connection, transaction);
++        command.Parameters.AddWithValue("id", paymentId);
++        command.Parameters.AddWithValue("from", from.ToCode());
++        command.Parameters.AddWithValue("to", to.ToCode());
++        command.Parameters.AddWithValue("reason", NpgsqlDbType.Varchar, (object?)failureReason ?? DBNull.Value);
++        command.Parameters.AddWithValue("cause", cause);
++        command.Parameters.AddWithValue("now", now.ToUniversalTime());
++        await command.ExecuteNonQueryAsync(cancellationToken);
++    }
++}
+diff --git a/src/PayLink.Api/Program.cs b/src/PayLink.Api/Program.cs
+index a51ee0e..8a519b5 100644
+--- a/src/PayLink.Api/Program.cs
++++ b/src/PayLink.Api/Program.cs
+@@ -1,4 +1,7 @@
+ using Npgsql;
++using PayLink.Api.Fees;
++using PayLink.Api.Fraud;
++using PayLink.Api.Payments;
+ using PayLink.Api.Wallets;
+ 
+ var builder = WebApplication.CreateBuilder(args);
+@@ -8,6 +11,18 @@ var connectionString = builder.Configuration.GetConnectionString("PayLink")
+ 
+ builder.Services.AddSingleton(NpgsqlDataSource.Create(connectionString));
+ builder.Services.AddScoped<WalletService>();
++builder.Services.AddSingleton<WalletLedger>();
++builder.Services.AddSingleton(TimeProvider.System);
++builder.Services.AddScoped<PaymentService>();
++
++// Fail at startup, not on the first payment, if the business rules are missing.
++builder.Services.AddOptions<FeeOptions>().BindConfiguration("Fees")
++    .Validate(o => o.CommissionRate > 0 && o.Categories.Count == 4, "The Fees configuration is incomplete.")
++    .ValidateOnStart();
++builder.Services.AddOptions<LimitOptions>().BindConfiguration("Limits")
++    .Validate(o => o is { DailyBasic: > 0, DailyVerified: > 0, SingleMin: > 0, SingleMax: > 0, VelocityMaxPayments: > 0, VelocityWindowSeconds: > 0, VelocityBlockMinutes: > 0 },
++        "The Limits configuration is incomplete.")
++    .ValidateOnStart();
+ 
+ var app = builder.Build();
+ 
+@@ -68,6 +83,8 @@ wallets.MapGet("/{walletId:guid}/ledger", async (Guid walletId, WalletService se
+     return result is null ? Results.NotFound(new { error = "Wallet was not found." }) : Results.Ok(result);
+ });
+ 
++app.MapPaymentEndpoints();
++
+ app.Run();
+ 
+ public partial class Program { }
+diff --git a/src/PayLink.Api/Wallets/CustomerAccounts.cs b/src/PayLink.Api/Wallets/CustomerAccounts.cs
+new file mode 100644
+index 0000000..0f5f29d
+--- /dev/null
++++ b/src/PayLink.Api/Wallets/CustomerAccounts.cs
+@@ -0,0 +1,48 @@
++using Npgsql;
++
++namespace PayLink.Api.Wallets;
++
++public sealed record CustomerAccount(Guid WalletId, bool Verified, DateTimeOffset? BlockedUntil, DateTimeOffset? VelocityBlockedUntil);
++
++/// <summary>What the Accounts module exposes to payment processing.</summary>
++public static class CustomerAccounts
++{
++    /// <summary>Locks the customer's wallet until the transaction ends, then reads the account.</summary>
++    public static async Task<CustomerAccount?> LockAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
++        Guid customerId, CancellationToken cancellationToken)
++    {
++        Guid walletId;
++        await using (var lookup = new NpgsqlCommand("""
++            SELECT w.id FROM wallets w JOIN users u ON u.id = w.user_id
++            WHERE u.id = @id AND u.role = 'CUSTOMER';
++            """, connection, transaction))
++        {
++            lookup.Parameters.AddWithValue("id", customerId);
++            if (await lookup.ExecuteScalarAsync(cancellationToken) is not Guid found) return null;
++            walletId = found;
++        }
++
++        await WalletLedger.LockWalletAsync(connection, transaction, walletId, cancellationToken);
++
++        // Read after the lock, so a block written by the previous payment is visible.
++        await using var command = new NpgsqlCommand(
++            "SELECT verification_level, blocked_until, velocity_blocked_until FROM users WHERE id = @id;",
++            connection, transaction);
++        command.Parameters.AddWithValue("id", customerId);
++        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
++        await reader.ReadAsync(cancellationToken);
++        return new CustomerAccount(walletId, reader.GetString(0) == "VERIFIED",
++            reader.IsDBNull(1) ? null : reader.GetFieldValue<DateTimeOffset>(1),
++            reader.IsDBNull(2) ? null : reader.GetFieldValue<DateTimeOffset>(2));
++    }
++
++    public static async Task BlockForVelocityAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
++        Guid customerId, DateTimeOffset until, CancellationToken cancellationToken)
++    {
++        await using var command = new NpgsqlCommand(
++            "UPDATE users SET velocity_blocked_until = @until WHERE id = @id;", connection, transaction);
++        command.Parameters.AddWithValue("until", until.ToUniversalTime());
++        command.Parameters.AddWithValue("id", customerId);
++        await command.ExecuteNonQueryAsync(cancellationToken);
++    }
++}
+diff --git a/src/PayLink.Api/Wallets/WalletLedger.cs b/src/PayLink.Api/Wallets/WalletLedger.cs
+new file mode 100644
+index 0000000..4fa2861
+--- /dev/null
++++ b/src/PayLink.Api/Wallets/WalletLedger.cs
+@@ -0,0 +1,127 @@
++using Npgsql;
++
++namespace PayLink.Api.Wallets;
++
++/// <summary>
++/// Hold, release and capture as append-only ledger entries. Every method joins the caller's
++/// transaction, so money and payment state commit together.
++/// </summary>
++public sealed class WalletLedger
++{
++    public static readonly Guid PayLinkWalletId = new("00000000-0000-0000-0000-000000000001");
++
++    /// <summary>The caller must hold the lock on the wallet row (see LockWalletAsync).</summary>
++    public async Task<bool> TryHoldAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
++        Guid walletId, Guid paymentId, decimal total, string who, CancellationToken cancellationToken)
++    {
++        await using (var balance = new NpgsqlCommand(
++            "SELECT COALESCE(SUM(amount), 0) FROM ledger_entries WHERE wallet_id = @wallet AND bucket = 'AVAILABLE';",
++            connection, transaction))
++        {
++            balance.Parameters.AddWithValue("wallet", walletId);
++            if ((decimal)(await balance.ExecuteScalarAsync(cancellationToken))! < total) return false;
++        }
++
++        await using (var hold = new NpgsqlCommand(
++            "INSERT INTO holds (payment_id, wallet_id, amount) VALUES (@payment, @wallet, @amount);",
++            connection, transaction))
++        {
++            hold.Parameters.AddWithValue("payment", paymentId);
++            hold.Parameters.AddWithValue("wallet", walletId);
++            hold.Parameters.AddWithValue("amount", total);
++            await hold.ExecuteNonQueryAsync(cancellationToken);
++        }
++
++        var entry = new Entry(connection, transaction, paymentId, "HOLD", who, "payment hold");
++        await entry.AddAsync(walletId, "AVAILABLE", -total, cancellationToken);
++        await entry.AddAsync(walletId, "HELD", total, cancellationToken);
++        return true;
++    }
++
++    public static async Task LockWalletAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
++        Guid walletId, CancellationToken cancellationToken)
++    {
++        await using var command = new NpgsqlCommand(
++            "SELECT id FROM wallets WHERE id = @wallet FOR UPDATE;", connection, transaction);
++        command.Parameters.AddWithValue("wallet", walletId);
++        await command.ExecuteScalarAsync(cancellationToken);
++    }
++
++    /// <summary>Returns false, moving nothing, if the hold was already released or captured.</summary>
++    public async Task<bool> ReleaseAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
++        Guid paymentId, string who, string why, CancellationToken cancellationToken)
++    {
++        var hold = await CloseHoldAsync(connection, transaction, paymentId, "RELEASED", cancellationToken);
++        if (hold is null) return false;
++
++        var entry = new Entry(connection, transaction, paymentId, "RELEASE", who, why);
++        await entry.AddAsync(hold.Value.WalletId, "HELD", -hold.Value.Amount, cancellationToken);
++        await entry.AddAsync(hold.Value.WalletId, "AVAILABLE", hold.Value.Amount, cancellationToken);
++        return true;
++    }
++
++    /// <summary>
++    /// Turns the hold into a charge, credits the fee to PayLink and pays the agent's commission out of it.
++    /// Returns false, moving nothing, if the hold was already released or captured.
++    /// </summary>
++    public async Task<bool> CaptureAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
++        Guid paymentId, decimal fee, Guid? agentWalletId, decimal commission, string who, string why,
++        CancellationToken cancellationToken)
++    {
++        var hold = await CloseHoldAsync(connection, transaction, paymentId, "CAPTURED", cancellationToken);
++        if (hold is null) return false;
++
++        var capture = new Entry(connection, transaction, paymentId, "CAPTURE", who, why);
++        await capture.AddAsync(hold.Value.WalletId, "HELD", -hold.Value.Amount, cancellationToken);
++        if (fee > 0) await capture.AddAsync(PayLinkWalletId, "AVAILABLE", fee, cancellationToken);
++
++        if (agentWalletId is { } agent && commission > 0)
++        {
++            var paid = new Entry(connection, transaction, paymentId, "COMMISSION", who, "agent commission");
++            await paid.AddAsync(PayLinkWalletId, "AVAILABLE", -commission, cancellationToken);
++            await paid.AddAsync(agent, "AVAILABLE", commission, cancellationToken);
++        }
++
++        return true;
++    }
++
++    private static async Task<(Guid WalletId, decimal Amount)?> CloseHoldAsync(NpgsqlConnection connection,
++        NpgsqlTransaction transaction, Guid paymentId, string status, CancellationToken cancellationToken)
++    {
++        await using var command = new NpgsqlCommand("""
++            UPDATE holds SET status = @status WHERE payment_id = @payment AND status = 'ACTIVE'
++            RETURNING wallet_id, amount;
++            """, connection, transaction);
++        command.Parameters.AddWithValue("status", status);
++        command.Parameters.AddWithValue("payment", paymentId);
++        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
++        return await reader.ReadAsync(cancellationToken) ? (reader.GetGuid(0), reader.GetDecimal(1)) : null;
++    }
++
++    private sealed record Entry(NpgsqlConnection Connection, NpgsqlTransaction Transaction,
++        Guid PaymentId, string Type, string Who, string Why)
++    {
++        // Ledger entry and audit row are written together (brief: 100% of money movements audited).
++        public async Task AddAsync(Guid walletId, string bucket, decimal amount, CancellationToken cancellationToken)
++        {
++            var id = Guid.NewGuid();
++            await using var command = new NpgsqlCommand("""
++                INSERT INTO ledger_entries (id, wallet_id, payment_id, type, bucket, amount, reason)
++                VALUES (@id, @wallet, @payment, @type, @bucket, @amount, @why);
++                INSERT INTO audit_logs (id, who, why, action, entity_type, entity_id, ledger_entry_id)
++                VALUES (@audit, @who, @why, @action, 'Payment', @payment, @id);
++                """, Connection, Transaction);
++            command.Parameters.AddWithValue("id", id);
++            command.Parameters.AddWithValue("wallet", walletId);
++            command.Parameters.AddWithValue("payment", PaymentId);
++            command.Parameters.AddWithValue("type", Type);
++            command.Parameters.AddWithValue("bucket", bucket);
++            command.Parameters.AddWithValue("amount", amount);
++            command.Parameters.AddWithValue("why", Why);
++            command.Parameters.AddWithValue("audit", Guid.NewGuid());
++            command.Parameters.AddWithValue("who", Who);
++            command.Parameters.AddWithValue("action", $"LEDGER_{Type}");
++            await command.ExecuteNonQueryAsync(cancellationToken);
++        }
++    }
++}
+diff --git a/src/PayLink.Api/Wallets/WalletService.cs b/src/PayLink.Api/Wallets/WalletService.cs
+index 93f81d6..36bd372 100644
+--- a/src/PayLink.Api/Wallets/WalletService.cs
++++ b/src/PayLink.Api/Wallets/WalletService.cs
+@@ -47,7 +47,7 @@ public sealed class WalletService(NpgsqlDataSource dataSource)
+                    COALESCE(SUM(le.amount) FILTER (WHERE le.bucket = 'HELD'), 0)::numeric(19,2) AS held
+             FROM wallets w
+             LEFT JOIN ledger_entries le ON le.wallet_id = w.id
+-            WHERE w.id = @wallet_id
++            WHERE w.id = @wallet_id AND w.user_id IS NOT NULL
+             GROUP BY w.id, w.user_id, w.currency;
+             """;
+ 
+@@ -79,7 +79,7 @@ public sealed class WalletService(NpgsqlDataSource dataSource)
+ 
+         // Locking the wallet serializes concurrent money movements for this wallet.
+         await using (var lockCommand = new NpgsqlCommand(
+-            "SELECT id FROM wallets WHERE id = @wallet_id FOR UPDATE;", connection, transaction))
++            "SELECT id FROM wallets WHERE id = @wallet_id AND user_id IS NOT NULL FOR UPDATE;", connection, transaction))
+         {
+             lockCommand.Parameters.AddWithValue("wallet_id", walletId);
+             var found = await lockCommand.ExecuteScalarAsync(cancellationToken);
+@@ -131,7 +131,7 @@ public sealed class WalletService(NpgsqlDataSource dataSource)
+     public async Task<IReadOnlyList<LedgerEntryResponse>?> GetLedgerAsync(Guid walletId, CancellationToken cancellationToken)
+     {
+         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+-        await using (var exists = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM wallets WHERE id = @id);", connection))
++        await using (var exists = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM wallets WHERE id = @id AND user_id IS NOT NULL);", connection))
+         {
+             exists.Parameters.AddWithValue("id", walletId);
+             if (!(bool)(await exists.ExecuteScalarAsync(cancellationToken) ?? false)) return null;
+diff --git a/src/PayLink.Api/appsettings.json b/src/PayLink.Api/appsettings.json
+index 10f68b8..d7e2dcd 100644
+--- a/src/PayLink.Api/appsettings.json
++++ b/src/PayLink.Api/appsettings.json
+@@ -5,5 +5,38 @@
+       "Microsoft.AspNetCore": "Warning"
+     }
+   },
+-  "AllowedHosts": "*"
++  "AllowedHosts": "*",
++  "Fees": {
++    "CommissionRate": 0.4,
++    "Categories": {
++      "ELECTRICITY": {
++        "Type": "Fixed",
++        "Amount": 2.5
++      },
++      "WATER": {
++        "Type": "Fixed",
++        "Amount": 2.5
++      },
++      "MOBILE": {
++        "Type": "Percentage",
++        "Rate": 0.015,
++        "Minimum": 1
++      },
++      "INTERNET": {
++        "Type": "Tiered",
++        "Threshold": 200,
++        "LowFee": 2,
++        "HighFee": 4
++      }
++    }
++  },
++  "Limits": {
++    "DailyBasic": 5000,
++    "DailyVerified": 30000,
++    "SingleMin": 5,
++    "SingleMax": 10000,
++    "VelocityMaxPayments": 5,
++    "VelocityWindowSeconds": 60,
++    "VelocityBlockMinutes": 10
++  }
+ }
+diff --git a/tests/PayLink.Api.Tests/PaymentHardCaseTests.cs b/tests/PayLink.Api.Tests/PaymentHardCaseTests.cs
+new file mode 100644
+index 0000000..bc261e0
+--- /dev/null
++++ b/tests/PayLink.Api.Tests/PaymentHardCaseTests.cs
+@@ -0,0 +1,192 @@
++using Microsoft.Extensions.Options;
++using Npgsql;
++using PayLink.Api.Fees;
++using PayLink.Api.Fraud;
++using PayLink.Api.Payments;
++using PayLink.Api.Wallets;
++
++namespace PayLink.Api.Tests;
++
++/// <summary>Runs only when PAYLINK_TEST_DB points at a migrated PostgreSQL database.</summary>
++public sealed class PostgresFactAttribute : FactAttribute
++{
++    public PostgresFactAttribute()
++    {
++        if (Environment.GetEnvironmentVariable("PAYLINK_TEST_DB") is null) Skip = "PAYLINK_TEST_DB is not set.";
++    }
++}
++
++public class PaymentHardCaseTests
++{
++    private static readonly Guid Electricity = new("20000000-0000-0000-0000-000000000001");
++
++    private static NpgsqlDataSource Db() => NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("PAYLINK_TEST_DB")!);
++
++    private sealed class Snapshot<T>(T value) : IOptionsSnapshot<T>
++        where T : class
++    {
++        public T Value => value;
++        public T Get(string? name) => value;
++    }
++
++    private static PaymentService Service(NpgsqlDataSource db) => new(db, new WalletLedger(),
++        new Snapshot<FeeOptions>(FeeTests.Options()), new Snapshot<LimitOptions>(FraudCheckTests.Limits()), TimeProvider.System);
++
++    private static PayRequest Bill(Guid customer, decimal amount = 350m, Guid? agent = null) =>
++        new(customer, Electricity, amount, agent, new() { ["meterNumber"] = "12345" });
++
++    private static async Task<(Guid UserId, Guid WalletId)> Customer(NpgsqlDataSource db, decimal balance)
++    {
++        var wallets = new WalletService(db);
++        var account = await wallets.CreateAccountAsync(new("Sara Test", $"+20{Guid.NewGuid():N}"[..20]), default);
++        await wallets.TopUpAsync(account.WalletId, new(balance, "SIMULATED_CARD", null), default);
++        return (account.UserId, account.WalletId);
++    }
++
++    private static async Task<decimal> Scalar(NpgsqlDataSource db, string sql, Guid id)
++    {
++        await using var connection = await db.OpenConnectionAsync();
++        await using var command = new NpgsqlCommand(sql, connection);
++        command.Parameters.AddWithValue("id", id);
++        return Convert.ToDecimal(await command.ExecuteScalarAsync());
++    }
++
++    private const string Payments = "SELECT COUNT(*) FROM payments WHERE customer_id = @id;";
++    private const string Holds = "SELECT COUNT(*) FROM holds h JOIN payments p ON p.id = h.payment_id WHERE p.customer_id = @id;";
++
++    [PostgresFact]
++    public async Task HardCase1_RepeatedRequest_ChargesOnceAndReturnsTheFirstResult()
++    {
++        var db = Db();
++        var (user, wallet) = await Customer(db, 1000m);
++
++        var first = await Service(db).PayAsync(Bill(user), "key-1", default);
++        var second = await Service(db).PayAsync(Bill(user, 350.00m), "key-1", default);
++
++        Assert.Equal("FUNDS_HELD", first.Payment.Status);
++        Assert.Equal(first.Payment, second.Payment);
++        Assert.True(second.Replayed);
++        Assert.Equal(1m, await Scalar(db, Holds, user));
++        var balance = await new WalletService(db).GetBalanceAsync(wallet, default);
++        Assert.Equal(647.50m, balance!.AvailableBalance);
++        Assert.Equal(352.50m, balance.HeldBalance);
++    }
++
++    [PostgresFact]
++    public async Task HardCase1_SimultaneousDuplicates_CreateOnePayment()
++    {
++        var db = Db();
++        var (user, _) = await Customer(db, 5000m);
++
++        var results = await Task.WhenAll(Enumerable.Range(0, 10)
++            .Select(_ => Task.Run(() => Service(db).PayAsync(Bill(user), "same-key", default))));
++
++        Assert.Single(results.Select(r => r.Payment.PaymentId).Distinct());
++        Assert.Equal(1m, await Scalar(db, Payments, user));
++        Assert.Equal(1m, await Scalar(db, Holds, user));
++    }
++
++    [PostgresFact]
++    public async Task SameKeyWithDifferentContent_IsAConflict()
++    {
++        var db = Db();
++        var (user, _) = await Customer(db, 1000m);
++        await Service(db).PayAsync(Bill(user), "key-1", default);
++
++        await Assert.ThrowsAsync<IdempotencyConflictException>(() => Service(db).PayAsync(Bill(user, 100m), "key-1", default));
++
++        Assert.Equal(1m, await Scalar(db, Payments, user));
++    }
++
++    [PostgresFact]
++    public async Task HardCase4_TwoPaymentsAtOnce_OneIsRejectedAndBalanceStaysPositive()
++    {
++        var db = Db();
++        // Repeat: a race that only sometimes loses would slip through a single attempt.
++        for (var attempt = 0; attempt < 20; attempt++)
++        {
++            var (user, wallet) = await Customer(db, 400m);
++
++            var results = await Task.WhenAll(
++                Task.Run(() => Service(db).PayAsync(Bill(user), "a", default)),
++                Task.Run(() => Service(db).PayAsync(Bill(user), "b", default)));
++
++            var statuses = string.Join(",", results.Select(r => r.Payment.Status).Order());
++            Assert.Equal("FUNDS_HELD,REJECTED", statuses);
++            var balance = await new WalletService(db).GetBalanceAsync(wallet, default);
++            Assert.Equal(47.50m, balance!.AvailableBalance);
++        }
++    }
++
++    [PostgresFact]
++    public async Task SixthPaymentInAMinute_IsRejectedAndAccountStaysBlocked()
++    {
++        var db = Db();
++        var (user, _) = await Customer(db, 1000m);
++        for (var i = 1; i <= 5; i++)
++            Assert.Equal("FUNDS_HELD", (await Service(db).PayAsync(Bill(user, 10m), $"k{i}", default)).Payment.Status);
++
++        var sixth = await Service(db).PayAsync(Bill(user, 10m), "k6", default);
++        var seventh = await Service(db).PayAsync(Bill(user, 10m), "k7", default);
++
++        Assert.Equal("REJECTED", sixth.Payment.Status);
++        Assert.Equal("account blocked", seventh.Payment.Reason!);
++    }
++
++    [PostgresFact]
++    public async Task Release_ReturnsTheHeldMoneyOnlyOnce()
++    {
++        var db = Db();
++        var (user, wallet) = await Customer(db, 1000m);
++        var paymentId = (await Service(db).PayAsync(Bill(user), "k", default)).Payment.PaymentId;
++
++        await using var connection = await db.OpenConnectionAsync();
++        await using var transaction = await connection.BeginTransactionAsync();
++        var ledger = new WalletLedger();
++        Assert.True(await ledger.ReleaseAsync(connection, transaction, paymentId, "test", "biller refused", default));
++        Assert.False(await ledger.ReleaseAsync(connection, transaction, paymentId, "test", "again", default));
++        await transaction.CommitAsync();
++
++        var balance = await new WalletService(db).GetBalanceAsync(wallet, default);
++        Assert.Equal(1000m, balance!.AvailableBalance);
++        Assert.Equal(0m, balance.HeldBalance);
++    }
++
++    [PostgresFact]
++    public async Task Capture_ChargesOnceAndSplitsFeeAndCommission()
++    {
++        var db = Db();
++        var (user, wallet) = await Customer(db, 1000m);
++        var (agent, agentWallet) = await Customer(db, 1m);
++        await using var connection = await db.OpenConnectionAsync();
++        await using (var promote = new NpgsqlCommand("UPDATE users SET role = 'AGENT' WHERE id = @id;", connection))
++        {
++            promote.Parameters.AddWithValue("id", agent);
++            await promote.ExecuteNonQueryAsync();
++        }
++
++        var paymentId = (await Service(db).PayAsync(Bill(user, agent: agent), "k", default)).Payment.PaymentId;
++
++        await using var transaction = await connection.BeginTransactionAsync();
++        var ledger = new WalletLedger();
++        Assert.True(await ledger.CaptureAsync(connection, transaction, paymentId, 2.50m, agentWallet, 1.00m, "test", "confirmed", default));
++        Assert.False(await ledger.CaptureAsync(connection, transaction, paymentId, 2.50m, agentWallet, 1.00m, "test", "again", default));
++        await transaction.CommitAsync();
++
++        var balance = await new WalletService(db).GetBalanceAsync(wallet, default);
++        Assert.Equal(647.50m, balance!.AvailableBalance);
++        Assert.Equal(0m, balance.HeldBalance);
++        Assert.Equal(2m, (await new WalletService(db).GetBalanceAsync(agentWallet, default))!.AvailableBalance);
++        // PayLink keeps the fee minus the commission it paid.
++        Assert.Equal(1.50m, await Scalar(db,
++            "SELECT SUM(amount) FROM ledger_entries WHERE payment_id = @id AND wallet_id = '00000000-0000-0000-0000-000000000001';", paymentId));
++    }
++
++    [Fact]
++    public void CairoDay_HandlesTheMissingMidnightWhenSummerTimeStarts()
++    {
++        var start = CairoCalendar.StartOfDayUtc(new DateTimeOffset(2026, 4, 24, 12, 0, 0, TimeSpan.Zero));
++
++        Assert.Equal(new DateTimeOffset(2026, 4, 23, 22, 0, 0, TimeSpan.Zero), start);
++    }
++}
+-- 
+2.43.0
+

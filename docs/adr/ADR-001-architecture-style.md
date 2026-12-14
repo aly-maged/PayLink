@@ -1,6 +1,6 @@
 # ADR-001: Initial Architecture Style
 
-- **Status:** Accepted (team, 14 December 2026)
+- **Status:** Proposed for team approval
 - **Date:** 11 December 2026
 - **Decision owners:** PayLink project team
 
@@ -62,4 +62,4 @@ Select **Option A: a layered modular monolith for the core PayLink system**. Def
 
 ## Approval
 
-Accepted by the team on 14 December 2026 without changes. This is a team decision, not an instructor-approved one.
+This ADR is a proposed team decision, not an instructor-approved decision. Record the team's approval and any changes here before implementation.

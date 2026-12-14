@@ -1,0 +1,24 @@
+From b3add545cc945387c8571896ab293ab94bd7328b Mon Sep 17 00:00:00 2001
+From: "PayLink Team (AI-assisted)" <team@paylink.local>
+Date: Mon, 14 Dec 2026 00:23:09 +0000
+Subject: [PATCH 06/12] fix(money): round half-up as decided in D-13 (green)
+
+AI: Claude
+---
+ src/PayLink.Api/Wallets/MoneyAmount.cs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/PayLink.Api/Wallets/MoneyAmount.cs b/src/PayLink.Api/Wallets/MoneyAmount.cs
+index 314ee75..b7eba77 100644
+--- a/src/PayLink.Api/Wallets/MoneyAmount.cs
++++ b/src/PayLink.Api/Wallets/MoneyAmount.cs
+@@ -4,5 +4,5 @@ public static class MoneyAmount
+ {
+     public static bool IsValidTopUp(decimal amount) => amount > 0m;
+ 
+-    public static decimal RoundToCurrency(decimal amount) => decimal.Round(amount, 2, MidpointRounding.ToEven);
++    public static decimal RoundToCurrency(decimal amount) => decimal.Round(amount, 2, MidpointRounding.AwayFromZero);
+ }
+-- 
+2.43.0
+

@@ -1,0 +1,229 @@
+From 0d27340cfb49d5083d9c007ed9bc6c297200cf3a Mon Sep 17 00:00:00 2001
+From: "PayLink Team (AI-assisted)" <team@paylink.local>
+Date: Mon, 14 Dec 2026 00:26:50 +0000
+Subject: [PATCH 11/12] ci: coverage, image build, self-hosted deploy with
+ health check and rollback
+
+AI: Claude
+---
+ .github/workflows/dotnet.yml | 67 ++++++++++++++++++++++++++++++++++--
+ README.md                    | 14 ++++++--
+ docs/deployment.md           | 17 +++++++++
+ scripts/deploy.sh            | 37 ++++++++++++++++++++
+ src/PayLink.Api/Program.cs   | 16 +++++++++
+ 5 files changed, 145 insertions(+), 6 deletions(-)
+ create mode 100644 docs/deployment.md
+ create mode 100755 scripts/deploy.sh
+
+diff --git a/.github/workflows/dotnet.yml b/.github/workflows/dotnet.yml
+index 125a638..8bee3f0 100644
+--- a/.github/workflows/dotnet.yml
++++ b/.github/workflows/dotnet.yml
+@@ -13,11 +13,28 @@ jobs:
+   build-and-test:
+     runs-on: ubuntu-latest
+ 
++    services:
++      postgres:
++        image: postgres:17
++        env:
++          POSTGRES_DB: paylink
++          POSTGRES_USER: paylink_user
++          POSTGRES_PASSWORD: ci-only-password
++        ports:
++          - 5432:5432
++        options: >-
++          --health-cmd "pg_isready -U paylink_user -d paylink"
++          --health-interval 5s --health-timeout 5s --health-retries 10
++
++    env:
++      PAYLINK_TEST_DB: Host=localhost;Database=paylink;Username=paylink_user;Password=ci-only-password
++      PGPASSWORD: ci-only-password
++
+     steps:
+       - name: Checkout repository
+         uses: actions/checkout@v4
+ 
+-      - name: Setup .NET 10
++      - name: Setup .NET 9
+         uses: actions/setup-dotnet@v4
+         with:
+           dotnet-version: 9.0.x
+@@ -31,5 +48,49 @@ jobs:
+       - name: Build solution
+         run: dotnet build PayLink.slnx --configuration Release --no-restore
+ 
+-      - name: Run tests
+-        run: dotnet test PayLink.slnx --configuration Release --no-build --no-restore
++      - name: Apply migrations
++        run: for f in migrations/*.sql; do psql -v ON_ERROR_STOP=1 -h localhost -U paylink_user -d paylink -f "$f"; done
++
++      - name: Run tests with coverage
++        run: dotnet test PayLink.slnx --configuration Release --no-build --no-restore --collect:"XPlat Code Coverage" --results-directory TestResults
++
++      - name: Summarise coverage
++        run: |
++          dotnet tool install --global dotnet-reportgenerator-globaltool
++          reportgenerator -reports:"TestResults/**/coverage.cobertura.xml" -targetdir:coverage -reporttypes:"MarkdownSummaryGithub;Cobertura"
++          cat coverage/SummaryGithub.md >> "$GITHUB_STEP_SUMMARY"
++
++      - name: Upload coverage report
++        uses: actions/upload-artifact@v4
++        with:
++          name: coverage
++          path: coverage
++
++  build-image:
++    needs: build-and-test
++    runs-on: ubuntu-latest
++
++    steps:
++      - name: Checkout repository
++        uses: actions/checkout@v4
++
++      - name: Build API image
++        run: docker build -f src/PayLink.Api/Dockerfile -t paylink-api:${{ github.sha }} .
++
++  deploy:
++    needs: build-image
++    # Only trusted code reaches the laptop: never run this job for pull requests.
++    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
++    runs-on: self-hosted
++    concurrency: paylink-deploy
++
++    steps:
++      - name: Checkout repository
++        uses: actions/checkout@v4
++
++      - name: Deploy with health check and rollback
++        shell: bash
++        env:
++          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
++          IMAGE_TAG: ${{ github.sha }}
++        run: ./scripts/deploy.sh
+diff --git a/README.md b/README.md
+index cba7baf..b0914b6 100644
+--- a/README.md
++++ b/README.md
+@@ -3,14 +3,22 @@
+ 
+ The first implementation slice adds customer account creation, EGP wallets, ledger-based balance reads, simulated-card/agent-cash top-ups, and audit records.
+ 
+-1. Start PostgreSQL with `docker compose up -d postgres`.
+-2. Apply `migrations/001_accounts_wallet_ledger.sql` to the `paylink` database.
+-3. Start the API with `dotnet run --project src/PayLink.Api`.
++Run the whole stack (migrations are applied automatically):
++
++```bash
++cp .env.example .env
++docker compose up --build
++```
++
++The API listens on http://localhost:5100. Deployment: see [docs/deployment.md](docs/deployment.md).
+ 
+ Endpoints:
+ - `POST /api/accounts`
+ - `GET /api/wallets/{walletId}`
+ - `POST /api/wallets/{walletId}/top-ups`
+ - `GET /api/wallets/{walletId}/ledger`
++- `POST /api/payments` (needs an `Idempotency-Key` header; holds the money, the biller call is not built yet)
++- `GET /api/payments/{paymentId}`
++- `GET /health`
+ 
+ This is a coursework development slice. Authentication and authorization are not implemented yet; do not expose wallet endpoints publicly until wallet ownership checks are added.
+diff --git a/docs/deployment.md b/docs/deployment.md
+new file mode 100644
+index 0000000..47cba28
+--- /dev/null
++++ b/docs/deployment.md
+@@ -0,0 +1,17 @@
++# Local deployment
++
++A push to `main` runs build and tests, builds the image, then deploys on a self-hosted runner.
++
++## One-time setup (on the team laptop)
++1. Install Docker (with compose), Git and curl. On Windows the job uses Git Bash.
++2. GitHub: Settings → Actions → Runners → New self-hosted runner. Follow the commands shown there.
++3. GitHub: Settings → Secrets and variables → Actions → add `POSTGRES_PASSWORD`.
++   It must match the password the database volume was first created with.
++
++Keep the repository private: a self-hosted runner executes repository code on your machine.
++
++## Health check and rollback
++`scripts/deploy.sh` waits for `GET /health`. If it fails, the script restarts the previous API image and
++the job fails. Manual rollback to an earlier commit:
++
++    IMAGE_TAG=<old-sha> docker compose up -d --no-build --no-deps api
+diff --git a/scripts/deploy.sh b/scripts/deploy.sh
+new file mode 100755
+index 0000000..a02535c
+--- /dev/null
++++ b/scripts/deploy.sh
+@@ -0,0 +1,37 @@
++#!/usr/bin/env bash
++# Deploys the compose stack and rolls the API back to the previous image if the health check fails.
++# Migrations are additive, so the previous image still works against the newer schema.
++set -euo pipefail
++
++: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}"
++: "${IMAGE_TAG:?IMAGE_TAG must be set, for example the commit SHA}"
++export POSTGRES_PASSWORD IMAGE_TAG
++HEALTH_URL="${HEALTH_URL:-http://localhost:5100/health}"
++
++previous="$(docker inspect --format '{{.Config.Image}}' paylink-api 2>/dev/null || true)"
++
++healthy() {
++  for _ in $(seq 1 "${HEALTH_ATTEMPTS:-30}"); do
++    curl --fail --silent --max-time 3 "$HEALTH_URL" >/dev/null && return 0
++    sleep "${HEALTH_DELAY:-2}"
++  done
++  return 1
++}
++
++if docker compose up -d --build && healthy; then
++  echo "Deployed paylink-api:${IMAGE_TAG}"
++  exit 0
++fi
++
++echo "Deployment of paylink-api:${IMAGE_TAG} failed" >&2
++docker compose logs --tail 50 migrate api >&2 || true
++
++if [[ -z "$previous" ]]; then
++  echo "No previous image to roll back to" >&2
++  exit 1
++fi
++
++echo "Rolling back to ${previous}" >&2
++IMAGE_TAG="${previous##*:}" docker compose up -d --no-build --no-deps api
++healthy && echo "Rollback succeeded" >&2 || echo "Rollback is unhealthy, fix by hand" >&2
++exit 1
+diff --git a/src/PayLink.Api/Program.cs b/src/PayLink.Api/Program.cs
+index 8a519b5..01b573f 100644
+--- a/src/PayLink.Api/Program.cs
++++ b/src/PayLink.Api/Program.cs
+@@ -36,6 +36,22 @@ app.MapGet("/db-test", async (NpgsqlDataSource dataSource, CancellationToken can
+     return Results.Ok(new { Message = "Connected successfully!", Database = databaseName });
+ });
+ 
++// Used by the deployment: healthy only if the database is reachable and migrated.
++app.MapGet("/health", async (NpgsqlDataSource dataSource, CancellationToken cancellationToken) =>
++{
++    try
++    {
++        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
++        await using var command = new NpgsqlCommand("SELECT COUNT(*) FROM payments WHERE false", connection);
++        await command.ExecuteScalarAsync(cancellationToken);
++        return Results.Ok(new { status = "healthy" });
++    }
++    catch (NpgsqlException)
++    {
++        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
++    }
++});
++
+ var accounts = app.MapGroup("/api/accounts").WithTags("Accounts");
+ accounts.MapPost("", async (CreateAccountRequest request, WalletService service, CancellationToken cancellationToken) =>
+ {
+-- 
+2.43.0
+

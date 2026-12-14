@@ -1,6 +1,6 @@
 # ADR-002: Communication Between PayLink Modules
 
-- **Status:** Accepted (team, 14 December 2026)
+- **Status:** Proposed for team approval
 - **Date:** 11 December 2026
 
 ## Context

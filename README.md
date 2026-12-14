@@ -1,43 +1,31 @@
-# PayLink
 
-Bill-payment and wallet backend (ASP.NET Core 9, PostgreSQL 17). Customers pay electricity, water, mobile and internet bills from a wallet; every money movement is a ledger entry.
+## Accounts & Wallet — initial Phase 2 slice
 
-## Run it (two commands)
+The first implementation slice adds customer account creation, EGP wallets, ledger-based balance reads, simulated-card/agent-cash top-ups, and audit records.
+
+Run the whole stack (migrations are applied automatically):
 
 ```bash
-git clone <repository-url> PayLink && cd PayLink
+cp .env.example .env
 docker compose up --build
 ```
 
-Compose starts PostgreSQL, applies every file in `migrations/` once (the `migrate` service), then starts the API.
+The API listens on http://localhost:5100. Deployment: see [docs/deployment.md](docs/deployment.md).
 
-- API: http://localhost:5100 (`GET /` should answer `PayLink API is running`)
-- Database: `localhost:5432`, database `paylink`, user `paylink_user`
-- The default password is a local-development value. To change it, copy `.env.example` to `.env` and edit it before `docker compose up`.
-- Start over with an empty database: `docker compose down -v`
+Endpoints:
+- `POST /api/accounts`
+- `GET /api/wallets/{walletId}`
+- `POST /api/wallets/{walletId}/top-ups`
+- `GET /api/wallets/{walletId}/ledger`
+- `POST /api/payments` (needs an `Idempotency-Key` header; holds the money, the biller call is not built yet)
+- `GET /api/payments/{paymentId}`
+- `GET /health`
+- `GET /api/billers`
+- `POST /api/admin/billers`, `PUT /api/admin/billers/{id}`
+- `POST /api/admin/billers/{billerId}/services`, `PUT /api/admin/services/{id}`
 
-## Endpoints
+Admin calls need the header `X-Admin-Id: 30000000-0000-0000-0000-000000000001` (demo admin).
 
-| Area | Endpoints |
-|---|---|
-| Accounts and wallet | `POST /api/accounts`, `GET /api/wallets/{id}`, `POST /api/wallets/{id}/top-ups`, `GET /api/wallets/{id}/ledger` |
-| Biller catalog (customer) | `GET /api/billers`, `GET /api/billers/{id}` |
-| Biller catalog (admin) | `GET/POST /api/admin/billers`, `PUT /api/admin/billers/{id}`, `POST /api/admin/billers/{id}/disable` and `/enable`, `POST /api/admin/billers/{id}/services`, `PUT /api/admin/services/{id}`, `POST /api/admin/services/{id}/disable` and `/enable` |
+Smoke test a running stack with `./scripts/smoke.sh`.
 
-Admin endpoints need the header `X-Actor-Id: <id of a user with role ADMIN>`. Migration 002 seeds one admin, `00000000-0000-0000-0000-0000000000a1`, plus the billers ElectroCo, AquaCo, TopUpNet (active) and NetCo (disabled). This header is a development stand-in for authentication: do not expose the API publicly.
-
-## Develop and test
-
-```bash
-docker compose up -d --wait postgres migrate      # database with the schema
-export PAYLINK_TEST_DB="Host=localhost;Port=5432;Database=paylink;Username=paylink_user;Password=change-me-local-only"
-dotnet test PayLink.slnx
-```
-
-Without `PAYLINK_TEST_DB` the tests that need a database are reported as skipped; unit tests still run. CI sets it, applies migrations with `migrations/run.sh`, and publishes a coverage report on every push.
-
-Migrations are plain SQL named `NNN_description.sql`. `migrations/run.sh` applies each file once and records it in `schema_migrations`, so it is safe to run repeatedly.
-
-## Documentation
-
-`docs/requirements.md`, `docs/design/` (PlantUML), `docs/adr/` (architecture decisions), `docs/prompt-log.md`.
+This is a coursework development slice. Authentication and authorization are not implemented yet; do not expose wallet endpoints publicly until wallet ownership checks are added.

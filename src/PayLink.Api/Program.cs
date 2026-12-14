@@ -1,6 +1,8 @@
 using Npgsql;
-using PayLink.Api.Catalog;
-using PayLink.Api.Security;
+using PayLink.Api.Billers;
+using PayLink.Api.Fees;
+using PayLink.Api.Fraud;
+using PayLink.Api.Payments;
 using PayLink.Api.Wallets;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -10,8 +12,19 @@ var connectionString = builder.Configuration.GetConnectionString("PayLink")
 
 builder.Services.AddSingleton(NpgsqlDataSource.Create(connectionString));
 builder.Services.AddScoped<WalletService>();
-builder.Services.AddScoped<ActorService>();
+builder.Services.AddSingleton<WalletLedger>();
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddScoped<PaymentService>();
 builder.Services.AddScoped<CatalogService>();
+
+// Fail at startup, not on the first payment, if the business rules are missing.
+builder.Services.AddOptions<FeeOptions>().BindConfiguration("Fees")
+    .Validate(o => o.CommissionRate > 0 && o.Categories.Count == 4, "The Fees configuration is incomplete.")
+    .ValidateOnStart();
+builder.Services.AddOptions<LimitOptions>().BindConfiguration("Limits")
+    .Validate(o => o is { DailyBasic: > 0, DailyVerified: > 0, SingleMin: > 0, SingleMax: > 0, VelocityMaxPayments: > 0, VelocityWindowSeconds: > 0, VelocityBlockMinutes: > 0 },
+        "The Limits configuration is incomplete.")
+    .ValidateOnStart();
 
 var app = builder.Build();
 
@@ -23,6 +36,22 @@ app.MapGet("/db-test", async (NpgsqlDataSource dataSource, CancellationToken can
     await using var command = new NpgsqlCommand("SELECT current_database()", connection);
     var databaseName = await command.ExecuteScalarAsync(cancellationToken);
     return Results.Ok(new { Message = "Connected successfully!", Database = databaseName });
+});
+
+// Used by the deployment: healthy only if the database is reachable and migrated.
+app.MapGet("/health", async (NpgsqlDataSource dataSource, CancellationToken cancellationToken) =>
+{
+    try
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT COUNT(*) FROM payments WHERE false", connection);
+        await command.ExecuteScalarAsync(cancellationToken);
+        return Results.Ok(new { status = "healthy" });
+    }
+    catch (NpgsqlException)
+    {
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    }
 });
 
 var accounts = app.MapGroup("/api/accounts").WithTags("Accounts");
@@ -73,6 +102,7 @@ wallets.MapGet("/{walletId:guid}/ledger", async (Guid walletId, WalletService se
 });
 
 app.MapCatalogEndpoints();
+app.MapPaymentEndpoints();
 
 app.Run();
 

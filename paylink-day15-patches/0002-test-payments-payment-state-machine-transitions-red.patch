@@ -1,0 +1,89 @@
+From e442cafa5f739d4c2ee765f0c5137b62cab9f8f9 Mon Sep 17 00:00:00 2001
+From: "PayLink Team (AI-assisted)" <team@paylink.local>
+Date: Mon, 14 Dec 2026 00:22:30 +0000
+Subject: [PATCH 02/12] test(payments): payment state machine transitions (red)
+
+AI: Claude
+---
+ src/PayLink.Api/Payments/PaymentState.cs     | 15 +++++++
+ tests/PayLink.Api.Tests/PaymentStateTests.cs | 46 ++++++++++++++++++++
+ 2 files changed, 61 insertions(+)
+ create mode 100644 src/PayLink.Api/Payments/PaymentState.cs
+ create mode 100644 tests/PayLink.Api.Tests/PaymentStateTests.cs
+
+diff --git a/src/PayLink.Api/Payments/PaymentState.cs b/src/PayLink.Api/Payments/PaymentState.cs
+new file mode 100644
+index 0000000..e7934c5
+--- /dev/null
++++ b/src/PayLink.Api/Payments/PaymentState.cs
+@@ -0,0 +1,15 @@
++namespace PayLink.Api.Payments;
++
++public enum PaymentStatus { Initiated, FundsHeld, SentToBiller, Completed, Failed, Unknown, Rejected, Refunded }
++
++public enum PaymentEvent { ChecksPassed, ChecksFailed, SentToBiller, BillerConfirmed, BillerRefused, TimedOut, HoldReleased }
++
++public sealed class InvalidTransitionException(PaymentStatus from, PaymentEvent trigger)
++    : InvalidOperationException($"A {from} payment cannot handle {trigger}.");
++
++public abstract class PaymentState
++{
++    public static PaymentState For(PaymentStatus status) => throw new NotImplementedException();
++
++    public PaymentStatus On(PaymentEvent trigger) => throw new NotImplementedException();
++}
+diff --git a/tests/PayLink.Api.Tests/PaymentStateTests.cs b/tests/PayLink.Api.Tests/PaymentStateTests.cs
+new file mode 100644
+index 0000000..563b64d
+--- /dev/null
++++ b/tests/PayLink.Api.Tests/PaymentStateTests.cs
+@@ -0,0 +1,46 @@
++using PayLink.Api.Payments;
++
++namespace PayLink.Api.Tests;
++
++public class PaymentStateTests
++{
++    [Theory]
++    [InlineData(PaymentStatus.Initiated, PaymentEvent.ChecksPassed, PaymentStatus.FundsHeld)]
++    [InlineData(PaymentStatus.Initiated, PaymentEvent.ChecksFailed, PaymentStatus.Rejected)]
++    [InlineData(PaymentStatus.FundsHeld, PaymentEvent.SentToBiller, PaymentStatus.SentToBiller)]
++    [InlineData(PaymentStatus.SentToBiller, PaymentEvent.BillerConfirmed, PaymentStatus.Completed)]
++    [InlineData(PaymentStatus.SentToBiller, PaymentEvent.BillerRefused, PaymentStatus.Failed)]
++    [InlineData(PaymentStatus.SentToBiller, PaymentEvent.TimedOut, PaymentStatus.Unknown)]
++    [InlineData(PaymentStatus.Unknown, PaymentEvent.BillerConfirmed, PaymentStatus.Completed)]
++    [InlineData(PaymentStatus.Unknown, PaymentEvent.BillerRefused, PaymentStatus.Failed)]
++    [InlineData(PaymentStatus.Failed, PaymentEvent.HoldReleased, PaymentStatus.Refunded)]
++    public void AllowedTransition_MovesToExpectedState(PaymentStatus from, PaymentEvent trigger, PaymentStatus expected)
++    {
++        Assert.Equal(expected, PaymentState.For(from).On(trigger));
++    }
++
++    [Fact]
++    public void EveryOtherCombination_IsRejected()
++    {
++        var allowed = 0;
++        var refused = 0;
++        foreach (var from in Enum.GetValues<PaymentStatus>())
++        {
++            foreach (var trigger in Enum.GetValues<PaymentEvent>())
++            {
++                try
++                {
++                    PaymentState.For(from).On(trigger);
++                    allowed++;
++                }
++                catch (InvalidTransitionException)
++                {
++                    refused++;
++                }
++            }
++        }
++
++        Assert.Equal(9, allowed);
++        Assert.Equal((8 * 7) - 9, refused);
++    }
++}
+-- 
+2.43.0
+
