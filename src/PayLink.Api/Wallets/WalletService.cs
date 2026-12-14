@@ -58,7 +58,7 @@ public sealed class WalletService(NpgsqlDataSource dataSource)
         if (!await reader.ReadAsync(cancellationToken)) return null;
 
         return new WalletBalanceResponse(
-            reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
+            reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetGuid(1), reader.GetString(2),
             reader.GetDecimal(3), reader.GetDecimal(4));
     }
 

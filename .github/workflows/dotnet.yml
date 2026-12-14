@@ -13,11 +13,35 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
 
+    # Real PostgreSQL for the API/database integration tests.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: paylink
+          POSTGRES_USER: paylink_user
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U paylink_user -d paylink"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGDATABASE: paylink
+      PGUSER: paylink_user
+      PGPASSWORD: ci-only-password
+      PAYLINK_TEST_DB: Host=localhost;Port=5432;Database=paylink;Username=paylink_user;Password=ci-only-password
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup .NET 10
+      - name: Setup .NET 9
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 9.0.x
@@ -31,5 +55,25 @@ jobs:
       - name: Build solution
         run: dotnet build PayLink.slnx --configuration Release --no-restore
 
-      - name: Run tests
-        run: dotnet test PayLink.slnx --configuration Release --no-build --no-restore
+      - name: Apply database migrations
+        run: sh migrations/run.sh
+
+      - name: Run tests with coverage
+        run: >
+          dotnet test PayLink.slnx --configuration Release --no-build --no-restore
+          --collect:"XPlat Code Coverage" --results-directory ./coverage
+
+      - name: Report coverage
+        if: always()
+        run: |
+          dotnet tool install --global dotnet-reportgenerator-globaltool
+          reportgenerator -reports:"coverage/**/coverage.cobertura.xml" -targetdir:coverage/report -reporttypes:"MarkdownSummaryGithub;TextSummary"
+          cat coverage/report/SummaryGithub.md >> "$GITHUB_STEP_SUMMARY"
+          cat coverage/report/Summary.txt
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage/report

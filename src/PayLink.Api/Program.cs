@@ -1,4 +1,6 @@
 using Npgsql;
+using PayLink.Api.Catalog;
+using PayLink.Api.Security;
 using PayLink.Api.Wallets;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -8,6 +10,8 @@ var connectionString = builder.Configuration.GetConnectionString("PayLink")
 
 builder.Services.AddSingleton(NpgsqlDataSource.Create(connectionString));
 builder.Services.AddScoped<WalletService>();
+builder.Services.AddScoped<ActorService>();
+builder.Services.AddScoped<CatalogService>();
 
 var app = builder.Build();
 
@@ -67,6 +71,8 @@ wallets.MapGet("/{walletId:guid}/ledger", async (Guid walletId, WalletService se
     var result = await service.GetLedgerAsync(walletId, cancellationToken);
     return result is null ? Results.NotFound(new { error = "Wallet was not found." }) : Results.Ok(result);
 });
+
+app.MapCatalogEndpoints();
 
 app.Run();
 
