@@ -22,7 +22,7 @@ public class CatalogTests
 
         await catalog.UpdateBillerAsync(billerId, new("Test Net", "DISABLED"), Admin, default);
 
-        Assert.False((await catalog.ListActiveAsync(default)).Any(b => b.Id == billerId));
+        Assert.DoesNotContain(await catalog.ListActiveAsync(default), b => b.Id == billerId);
     }
 
     [PostgresFact]
