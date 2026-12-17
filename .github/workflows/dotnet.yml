@@ -13,6 +13,7 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
 
+    # Real PostgreSQL for the API/database integration tests.
     services:
       postgres:
         image: postgres:17
@@ -24,11 +25,17 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U paylink_user -d paylink"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
 
     env:
-      PAYLINK_TEST_DB: Host=localhost;Database=paylink;Username=paylink_user;Password=ci-only-password
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGDATABASE: paylink
+      PGUSER: paylink_user
       PGPASSWORD: ci-only-password
+      PAYLINK_TEST_DB: Host=localhost;Port=5432;Database=paylink;Username=paylink_user;Password=ci-only-password
 
     steps:
       - name: Checkout repository
@@ -48,49 +55,25 @@ jobs:
       - name: Build solution
         run: dotnet build PayLink.slnx --configuration Release --no-restore
 
-      - name: Apply migrations
-        run: for f in migrations/*.sql; do psql -v ON_ERROR_STOP=1 -h localhost -U paylink_user -d paylink -f "$f"; done
+      - name: Apply database migrations
+        run: sh migrations/run.sh
 
       - name: Run tests with coverage
-        run: dotnet test PayLink.slnx --configuration Release --no-build --no-restore --collect:"XPlat Code Coverage" --results-directory TestResults
+        run: >
+          dotnet test PayLink.slnx --configuration Release --no-build --no-restore
+          --collect:"XPlat Code Coverage" --results-directory ./coverage
 
-      - name: Summarise coverage
+      - name: Report coverage
+        if: always()
         run: |
           dotnet tool install --global dotnet-reportgenerator-globaltool
-          reportgenerator -reports:"TestResults/**/coverage.cobertura.xml" -targetdir:coverage -reporttypes:"MarkdownSummaryGithub;Cobertura"
-          cat coverage/SummaryGithub.md >> "$GITHUB_STEP_SUMMARY"
+          reportgenerator -reports:"coverage/**/coverage.cobertura.xml" -targetdir:coverage/report -reporttypes:"MarkdownSummaryGithub;TextSummary"
+          cat coverage/report/SummaryGithub.md >> "$GITHUB_STEP_SUMMARY"
+          cat coverage/report/Summary.txt
 
       - name: Upload coverage report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: coverage
-          path: coverage
-
-  build-image:
-    needs: build-and-test
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Build API image
-        run: docker build -f src/PayLink.Api/Dockerfile -t paylink-api:${{ github.sha }} .
-
-  deploy:
-    needs: build-image
-    # Only trusted code reaches the laptop: never run this job for pull requests.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: self-hosted
-    concurrency: paylink-deploy
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Deploy with health check and rollback
-        shell: bash
-        env:
-          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
-          IMAGE_TAG: ${{ github.sha }}
-        run: ./scripts/deploy.sh
+          name: coverage-report
+          path: coverage/report

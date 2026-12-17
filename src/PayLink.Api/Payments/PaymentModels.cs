@@ -1,26 +1,19 @@
 namespace PayLink.Api.Payments;
 
-public sealed record PayRequest(Guid CustomerId, Guid ServiceId, decimal Amount, Guid? AgentId, Dictionary<string, string>? Inputs);
+public sealed record InquiryRequest(Guid ServiceId, Dictionary<string, string>? Inputs, decimal? Amount);
+public sealed record InquiryResponse(Guid ServiceId, decimal Amount, decimal Fee, decimal Total);
+public sealed record PayRequest(Guid ServiceId, Dictionary<string, string>? Inputs, decimal Amount);
 
-public sealed record PaymentResponse(Guid PaymentId, string Reference, string Status, decimal Amount, decimal Fee, decimal Total, string? Reason);
+public sealed record PaymentResponse(Guid Id, string Reference, Guid CustomerId, decimal Amount, decimal Fee, decimal Total,
+    string Status, string? FailureReason, string Message);
 
-public sealed record PayResult(PaymentResponse Payment, bool Replayed);
+public sealed record PaymentEventResponse(string EventType, string? FromStatus, string? ToStatus, string? Detail, DateTimeOffset At);
+public sealed record PaymentDetailResponse(PaymentResponse Payment, IReadOnlyList<PaymentEventResponse> History, IReadOnlyList<NotificationResponse> Notifications);
 
-public sealed class IdempotencyConflictException()
-    : InvalidOperationException("This idempotency key was already used for a different request.");
-
-public static class PaymentStatusCodes
+/// <summary>A request the payment flow cannot accept; no payment is created (D-23).</summary>
+public sealed class PaymentRequestException(int statusCode, string message) : Exception(message)
 {
-    public static string ToCode(this PaymentStatus status) => status switch
-    {
-        PaymentStatus.Initiated => "INITIATED",
-        PaymentStatus.FundsHeld => "FUNDS_HELD",
-        PaymentStatus.SentToBiller => "SENT_TO_BILLER",
-        PaymentStatus.Completed => "COMPLETED",
-        PaymentStatus.Failed => "FAILED",
-        PaymentStatus.Unknown => "UNKNOWN",
-        PaymentStatus.Rejected => "REJECTED",
-        PaymentStatus.Refunded => "REFUNDED",
-        _ => throw new ArgumentOutOfRangeException(nameof(status)),
-    };
+    public int StatusCode { get; } = statusCode;
 }
+
+public sealed record NotificationResponse(string Channel, string Template, string Status, int Attempts);

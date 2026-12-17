@@ -1,5 +1,3 @@
-name: paylink
-
 services:
   postgres:
     image: postgres:17
@@ -8,7 +6,8 @@ services:
     environment:
       POSTGRES_DB: paylink
       POSTGRES_USER: paylink_user
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      # Local-development default so a fresh clone starts with no setup; override in .env.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-local-only}
     ports:
       - "5432:5432"
     volumes:
@@ -19,20 +18,25 @@ services:
       timeout: 5s
       retries: 5
 
-  # Applies every migration on each start (the scripts are idempotent), so upgrades work too.
+  # Applies migrations/*.sql in order (each once) and exits. The API waits for it to succeed.
   migrate:
     image: postgres:17
+    container_name: paylink-migrate
+    restart: "no"
     environment:
-      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: paylink
+      PGUSER: paylink_user
+      PGPASSWORD: ${POSTGRES_PASSWORD:-change-me-local-only}
     volumes:
       - ./migrations:/migrations:ro
-    entrypoint: ["sh", "-c", "for f in /migrations/*.sql; do psql -v ON_ERROR_STOP=1 -h postgres -U paylink_user -d paylink -f $$f || exit 1; done"]
+    entrypoint: ["sh", "/migrations/run.sh"]
     depends_on:
       postgres:
         condition: service_healthy
 
   api:
-    image: paylink-api:${IMAGE_TAG:-local}
     build:
       context: .
       dockerfile: src/PayLink.Api/Dockerfile
@@ -42,12 +46,32 @@ services:
       - "5100:8080"
     environment:
       ASPNETCORE_URLS: http://+:8080
-      ConnectionStrings__PayLink: "Host=postgres;Port=5432;Database=paylink;Username=paylink_user;Password=${POSTGRES_PASSWORD}"
+      ConnectionStrings__PayLink: "Host=postgres;Port=5432;Database=paylink;Username=paylink_user;Password=${POSTGRES_PASSWORD:-change-me-local-only}"
+      Billers__ElectroCo__BaseUrl: http://mock-billers:8080/electroco/
+      Billers__AquaCo__BaseUrl: http://mock-billers:8080/aquaco/
+      Billers__TopUpNet__BaseUrl: http://mock-billers:8080/topupnet/
+      Billers__TopUpNet__CallbackToken: ${TOPUPNET_CALLBACK_TOKEN:-local-callback-token}
+      Notifications__BaseUrl: http://mock-billers:8080/notifications/
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      mock-billers:
+        condition: service_started
+
+  # Mock ElectroCo, AquaCo and TopUpNet. A number ending in 000 is refused; ending in 999 answers after 12 s.
+  mock-billers:
+    build:
+      context: .
+      dockerfile: mocks/PayLink.MockBillers/Dockerfile
+    container_name: paylink-mock-billers
+    restart: unless-stopped
+    ports:
+      - "5200:8080"
+    environment:
+      CallbackUrl: http://api:8080/api/callbacks/topupnet
+      CallbackToken: ${TOPUPNET_CALLBACK_TOKEN:-local-callback-token}
 
 volumes:
   postgres_data:

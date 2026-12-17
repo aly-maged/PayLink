@@ -5,4 +5,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/PayLink.Api.Tests/PayLink.Api.Tests.csproj" />
   </Folder>
+  <Folder Name="/mocks/">
+    <Project Path="mocks/PayLink.MockBillers/PayLink.MockBillers.csproj" />
+  </Folder>
 </Solution>

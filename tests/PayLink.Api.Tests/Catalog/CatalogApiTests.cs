@@ -1,3 +1,4 @@
+
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -16,7 +17,10 @@ public class CatalogApiTests : IClassFixture<WebApplicationFactory<Program>>
 
     private HttpClient CreateClient() =>
         _factory.WithWebHostBuilder(builder =>
-            builder.UseSetting("ConnectionStrings:PayLink", RequiresDatabaseFactAttribute.ConnectionString ?? "")).CreateClient();
+        {
+            builder.UseSetting("Workers:Enabled", "false");
+            builder.UseSetting("ConnectionStrings:PayLink", RequiresDatabaseFactAttribute.ConnectionString ?? "");
+        }).CreateClient();
 
     private static string NewCode() => "T" + Guid.NewGuid().ToString("N")[..10].ToUpperInvariant();
 

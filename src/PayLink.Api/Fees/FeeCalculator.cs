@@ -1,28 +1,45 @@
-using PayLink.Api.Wallets;
-
 namespace PayLink.Api.Fees;
 
-public sealed class FeeCalculator(FeeOptions options)
+/// <summary>One row of <c>fee_rules</c>.</summary>
+public sealed record FeeRule(string Strategy, decimal? FixedFee, decimal? Percentage, decimal? MinimumFee,
+    decimal? TierThreshold, decimal? TierLowFee, decimal? TierHighFee);
+
+/// <summary>STRATEGY pattern: one class per way of pricing a payment.</summary>
+public interface IFeeStrategy
 {
-    public decimal Fee(string billerCode, string category, decimal amount, DateOnly day) =>
-        StrategyFor(billerCode, category, day).Calculate(amount);
+    decimal Calculate(decimal amount);
+}
 
-    public decimal Commission(decimal fee) => MoneyAmount.RoundToCurrency(fee * options.CommissionRate);
+public sealed class FixedFeeStrategy(decimal fee) : IFeeStrategy
+{
+    public decimal Calculate(decimal amount) => fee;
+}
 
-    private IFeeStrategy StrategyFor(string billerCode, string category, DateOnly day)
+public sealed class PercentageFeeStrategy(decimal rate, decimal minimum) : IFeeStrategy
+{
+    // D-13: round half-up to 2 decimals, then apply the minimum.
+    public decimal Calculate(decimal amount) => Math.Max(decimal.Round(amount * rate, 2, MidpointRounding.AwayFromZero), minimum);
+}
+
+public sealed class TieredFeeStrategy(decimal threshold, decimal lowFee, decimal highFee) : IFeeStrategy
+{
+    public decimal Calculate(decimal amount) => amount <= threshold ? lowFee : highFee;
+}
+
+/// <summary>FACTORY: builds the strategy that a stored rule describes.</summary>
+public static class FeeStrategyFactory
+{
+    public static IFeeStrategy Create(FeeRule rule) => rule.Strategy switch
     {
-        var rule = options.Categories[category];
-        IFeeStrategy strategy = rule.Type switch
-        {
-            "Fixed" => new FixedFee(rule.Amount),
-            "Percentage" => new PercentageFee(rule.Rate, rule.Minimum),
-            "Tiered" => new TieredFee(rule.Threshold, rule.LowFee, rule.HighFee),
-            _ => throw new InvalidOperationException($"Unknown fee rule type '{rule.Type}'."),
-        };
+        "FIXED" => new FixedFeeStrategy(rule.FixedFee!.Value),
+        "PERCENTAGE" => new PercentageFeeStrategy(rule.Percentage!.Value, rule.MinimumFee!.Value),
+        "TIERED" => new TieredFeeStrategy(rule.TierThreshold!.Value, rule.TierLowFee!.Value, rule.TierHighFee!.Value),
+        _ => throw new InvalidOperationException($"Unknown fee strategy '{rule.Strategy}'."),
+    };
+}
 
-        var promotion = options.Promotion;
-        return promotion?.BillerCode == billerCode
-            ? new PromotionFee(strategy, promotion.Start, promotion.End, day)
-            : strategy;
-    }
+public static class FeeCalculator
+{
+    public static decimal Calculate(FeeRule rule, decimal amount, bool promotionActive) =>
+        promotionActive ? 0m : FeeStrategyFactory.Create(rule).Calculate(amount);
 }

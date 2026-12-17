@@ -1,87 +1,122 @@
 namespace PayLink.Api.Payments;
 
-public enum PaymentStatus { Initiated, FundsHeld, SentToBiller, Completed, Failed, Unknown, Rejected, Refunded }
-
-public enum PaymentEvent { ChecksPassed, ChecksFailed, SentToBiller, BillerConfirmed, BillerRefused, TimedOut, HoldReleased }
-
-public sealed class InvalidTransitionException(PaymentStatus from, PaymentEvent trigger)
-    : InvalidOperationException($"A {from} payment cannot handle {trigger}.");
-
-/// <summary>State pattern: each state lists only the events it accepts (brief section 2.5).</summary>
+/// <summary>
+/// STATE pattern: one class per node of the payment state diagram. Each state knows which triggers it accepts
+/// and which state follows; everything else is rejected, so illegal transitions cannot be written by accident.
+/// States hold no data, so a single shared instance per state is safe.
+/// </summary>
 public abstract class PaymentState
 {
+    public abstract PaymentStatus Status { get; }
+
+    /// <summary>Completed, Rejected and Refunded accept nothing (brief 2.5).</summary>
+    public virtual bool IsFinal => false;
+
+    /// <summary>Returns the next state, or throws <see cref="InvalidTransitionException"/>.</summary>
+    public PaymentState Handle(PaymentTrigger trigger) =>
+        Next(trigger) ?? throw new InvalidTransitionException(Status, trigger);
+
+    protected abstract PaymentState? Next(PaymentTrigger trigger);
+
     public static PaymentState For(PaymentStatus status) => status switch
     {
-        PaymentStatus.Initiated => new InitiatedState(),
-        PaymentStatus.FundsHeld => new FundsHeldState(),
-        PaymentStatus.SentToBiller => new SentToBillerState(),
-        PaymentStatus.Unknown => new UnknownState(),
-        PaymentStatus.Failed => new FailedState(),
-        PaymentStatus.Completed => new FinalState(PaymentStatus.Completed),
-        PaymentStatus.Rejected => new FinalState(PaymentStatus.Rejected),
-        PaymentStatus.Refunded => new FinalState(PaymentStatus.Refunded),
-        _ => throw new ArgumentOutOfRangeException(nameof(status)),
+        PaymentStatus.Initiated => InitiatedState.Instance,
+        PaymentStatus.FundsHeld => FundsHeldState.Instance,
+        PaymentStatus.SentToBiller => SentToBillerState.Instance,
+        PaymentStatus.Completed => CompletedState.Instance,
+        PaymentStatus.Rejected => RejectedState.Instance,
+        PaymentStatus.Failed => FailedState.Instance,
+        PaymentStatus.Unknown => UnknownState.Instance,
+        PaymentStatus.Refunded => RefundedState.Instance,
+        _ => throw new ArgumentOutOfRangeException(nameof(status), status, null),
     };
-
-    protected abstract PaymentStatus Status { get; }
-
-    public virtual PaymentStatus On(PaymentEvent trigger) => throw new InvalidTransitionException(Status, trigger);
 }
 
 public sealed class InitiatedState : PaymentState
 {
-    protected override PaymentStatus Status => PaymentStatus.Initiated;
+    public static readonly InitiatedState Instance = new();
+    public override PaymentStatus Status => PaymentStatus.Initiated;
 
-    public override PaymentStatus On(PaymentEvent trigger) => trigger switch
+    protected override PaymentState? Next(PaymentTrigger trigger) => trigger switch
     {
-        PaymentEvent.ChecksPassed => PaymentStatus.FundsHeld,
-        PaymentEvent.ChecksFailed => PaymentStatus.Rejected,
-        _ => base.On(trigger),
+        PaymentTrigger.FundsHeld => FundsHeldState.Instance,
+        PaymentTrigger.RejectedByFraudOrFunds => RejectedState.Instance,
+        _ => null,
     };
 }
 
 public sealed class FundsHeldState : PaymentState
 {
-    protected override PaymentStatus Status => PaymentStatus.FundsHeld;
+    public static readonly FundsHeldState Instance = new();
+    public override PaymentStatus Status => PaymentStatus.FundsHeld;
 
-    public override PaymentStatus On(PaymentEvent trigger) =>
-        trigger == PaymentEvent.SentToBiller ? PaymentStatus.SentToBiller : base.On(trigger);
+    protected override PaymentState? Next(PaymentTrigger trigger) => trigger switch
+    {
+        PaymentTrigger.SentToBiller => SentToBillerState.Instance,
+        _ => null,
+    };
 }
 
 public sealed class SentToBillerState : PaymentState
 {
-    protected override PaymentStatus Status => PaymentStatus.SentToBiller;
+    public static readonly SentToBillerState Instance = new();
+    public override PaymentStatus Status => PaymentStatus.SentToBiller;
 
-    public override PaymentStatus On(PaymentEvent trigger) => trigger switch
+    protected override PaymentState? Next(PaymentTrigger trigger) => trigger switch
     {
-        PaymentEvent.BillerConfirmed => PaymentStatus.Completed,
-        PaymentEvent.BillerRefused => PaymentStatus.Failed,
-        PaymentEvent.TimedOut => PaymentStatus.Unknown,
-        _ => base.On(trigger),
+        PaymentTrigger.BillerConfirmed => CompletedState.Instance,
+        PaymentTrigger.BillerRefused => FailedState.Instance,
+        PaymentTrigger.BillerTimedOut => UnknownState.Instance,
+        _ => null,
     };
 }
 
 public sealed class UnknownState : PaymentState
 {
-    protected override PaymentStatus Status => PaymentStatus.Unknown;
+    public static readonly UnknownState Instance = new();
+    public override PaymentStatus Status => PaymentStatus.Unknown;
 
-    public override PaymentStatus On(PaymentEvent trigger) => trigger switch
+    // Deliberately no HoldReleased: Unknown is never refunded directly, it must become Failed first.
+    protected override PaymentState? Next(PaymentTrigger trigger) => trigger switch
     {
-        PaymentEvent.BillerConfirmed => PaymentStatus.Completed,
-        PaymentEvent.BillerRefused => PaymentStatus.Failed,
-        _ => base.On(trigger),
+        PaymentTrigger.BillerLaterConfirmed => CompletedState.Instance,
+        PaymentTrigger.BillerLaterRefused => FailedState.Instance,
+        _ => null,
     };
 }
 
 public sealed class FailedState : PaymentState
 {
-    protected override PaymentStatus Status => PaymentStatus.Failed;
+    public static readonly FailedState Instance = new();
+    public override PaymentStatus Status => PaymentStatus.Failed;
 
-    public override PaymentStatus On(PaymentEvent trigger) =>
-        trigger == PaymentEvent.HoldReleased ? PaymentStatus.Refunded : base.On(trigger);
+    protected override PaymentState? Next(PaymentTrigger trigger) => trigger switch
+    {
+        PaymentTrigger.HoldReleased => RefundedState.Instance,
+        _ => null,
+    };
 }
 
-public sealed class FinalState(PaymentStatus status) : PaymentState
+public sealed class CompletedState : PaymentState
 {
-    protected override PaymentStatus Status => status;
+    public static readonly CompletedState Instance = new();
+    public override PaymentStatus Status => PaymentStatus.Completed;
+    public override bool IsFinal => true;
+    protected override PaymentState? Next(PaymentTrigger trigger) => null;
+}
+
+public sealed class RejectedState : PaymentState
+{
+    public static readonly RejectedState Instance = new();
+    public override PaymentStatus Status => PaymentStatus.Rejected;
+    public override bool IsFinal => true;
+    protected override PaymentState? Next(PaymentTrigger trigger) => null;
+}
+
+public sealed class RefundedState : PaymentState
+{
+    public static readonly RefundedState Instance = new();
+    public override PaymentStatus Status => PaymentStatus.Refunded;
+    public override bool IsFinal => true;
+    protected override PaymentState? Next(PaymentTrigger trigger) => null;
 }

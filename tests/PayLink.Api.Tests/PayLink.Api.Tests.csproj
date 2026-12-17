@@ -21,6 +21,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\PayLink.Api\PayLink.Api.csproj" />
+    <ProjectReference Include="..\..\mocks\PayLink.MockBillers\PayLink.MockBillers.csproj" />
   </ItemGroup>
 
 </Project>
