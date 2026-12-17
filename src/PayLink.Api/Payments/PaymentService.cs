@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 using Npgsql;
 using PayLink.Api.Audit;
 using PayLink.Api.Billers;
-using CatalogService = PayLink.Api.Catalog.CatalogService;
+using PayLink.Api.Catalog;
 using PayLink.Api.Fees;
 using PayLink.Api.Fraud;
 using PayLink.Api.Notifications;
@@ -253,7 +253,7 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
         return await GetAsync(paymentId, ct);
     }
 
-    private async Task<(ServiceResponse, BillerResponse, IBillerAdapter, Dictionary<string, string>)> ResolveAsync(
+    private async Task<(global::PayLink.Api.Catalog.ServiceResponse, global::PayLink.Api.Catalog.BillerResponse, IBillerAdapter, Dictionary<string, string>)> ResolveAsync(
         Guid serviceId, Dictionary<string, string>? inputs, CancellationToken ct)
     {
         var all = await catalog.ListBillersAsync(includeDisabled: true, ct);

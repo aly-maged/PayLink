@@ -1,4 +1,4 @@
-namespace PayLink.Api.Fraud.Legacy;
+namespace PayLink.Api.Fraud;
 
 /// <summary>Everything the rules need, loaded once. <c>RecentPayments</c> excludes the current one.</summary>
 public sealed record FraudContext(DateTimeOffset Now, DateTimeOffset? BlockedUntil, int RecentPayments,
