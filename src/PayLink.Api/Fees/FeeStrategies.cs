@@ -3,11 +3,6 @@ using PayLink.Api.Wallets;
 namespace PayLink.Api.Fees;
 
 /// <summary>Strategy pattern: one class per way of pricing a payment.</summary>
-public interface IFeeStrategy
-{
-    decimal Calculate(decimal amount);
-}
-
 public sealed class FixedFee(decimal fee) : IFeeStrategy
 {
     public decimal Calculate(decimal amount) => fee;

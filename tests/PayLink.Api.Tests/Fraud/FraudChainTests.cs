@@ -1,4 +1,4 @@
-using PayLink.Api.Fraud;
+using PayLink.Api.Fraud.Legacy;
 
 namespace PayLink.Api.Tests.Fraud;
 

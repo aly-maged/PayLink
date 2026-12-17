@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 using Npgsql;
 using PayLink.Api.Audit;
 using PayLink.Api.Billers;
-using PayLink.Api.Catalog;
+using CatalogService = PayLink.Api.Catalog.CatalogService;
 using PayLink.Api.Fees;
 using PayLink.Api.Fraud;
 using PayLink.Api.Notifications;
