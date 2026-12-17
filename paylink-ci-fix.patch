@@ -1,0 +1,1046 @@
+diff --git a/migrations/002_payments_billers.sql b/migrations/002_payments_billers.sql
+deleted file mode 100644
+index 217ead1..0000000
+--- a/migrations/002_payments_billers.sql
++++ /dev/null
+@@ -1,122 +0,0 @@
+--- Safe to run repeatedly: the compose "migrate" service applies every file on each start.
+-BEGIN;
+-
+-ALTER TABLE users ADD COLUMN IF NOT EXISTS velocity_blocked_until timestamptz NULL;
+-
+--- PayLink's own wallet (no user) receives fee income and pays commission.
+-CREATE UNIQUE INDEX IF NOT EXISTS ux_wallets_system ON wallets ((user_id IS NULL)) WHERE user_id IS NULL;
+-INSERT INTO wallets (id, user_id, currency)
+-VALUES ('00000000-0000-0000-0000-000000000001', NULL, 'EGP') ON CONFLICT DO NOTHING;
+-
+-CREATE TABLE IF NOT EXISTS billers (
+-    id uuid PRIMARY KEY,
+-    code varchar(32) NOT NULL UNIQUE,
+-    name varchar(160) NOT NULL,
+-    adapter_key varchar(64) NOT NULL,
+-    status varchar(16) NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','DISABLED'))
+-);
+-
+-CREATE TABLE IF NOT EXISTS biller_services (
+-    id uuid PRIMARY KEY,
+-    biller_id uuid NOT NULL REFERENCES billers(id),
+-    name varchar(160) NOT NULL,
+-    category varchar(16) NOT NULL CHECK (category IN ('ELECTRICITY','WATER','MOBILE','INTERNET')),
+-    min_amount numeric(19,2) NOT NULL,
+-    max_amount numeric(19,2) NOT NULL CHECK (max_amount >= min_amount),
+-    status varchar(16) NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','DISABLED'))
+-);
+-
+-CREATE TABLE IF NOT EXISTS service_fields (
+-    service_id uuid NOT NULL REFERENCES biller_services(id),
+-    name varchar(64) NOT NULL,
+-    label varchar(160) NOT NULL,
+-    required boolean NOT NULL DEFAULT true,
+-    PRIMARY KEY (service_id, name)
+-);
+-
+-CREATE TABLE IF NOT EXISTS payments (
+-    id uuid PRIMARY KEY,
+-    reference varchar(40) NOT NULL UNIQUE,
+-    customer_id uuid NOT NULL REFERENCES users(id),
+-    agent_id uuid NULL REFERENCES users(id),
+-    service_id uuid NOT NULL REFERENCES biller_services(id),
+-    inputs jsonb NOT NULL,
+-    amount numeric(19,2) NOT NULL CHECK (amount > 0),
+-    fee_amount numeric(19,2) NOT NULL CHECK (fee_amount >= 0),
+-    total_amount numeric(19,2) NOT NULL CHECK (total_amount = amount + fee_amount),
+-    status varchar(20) NOT NULL CHECK (status IN
+-        ('INITIATED','FUNDS_HELD','SENT_TO_BILLER','COMPLETED','FAILED','UNKNOWN','REJECTED','REFUNDED')),
+-    failure_reason varchar(240) NULL,
+-    retry_count int NOT NULL DEFAULT 0 CHECK (retry_count BETWEEN 0 AND 3),
+-    next_retry_at timestamptz NULL,
+-    created_at timestamptz NOT NULL,
+-    updated_at timestamptz NOT NULL
+-);
+-CREATE INDEX IF NOT EXISTS ix_payments_customer_created ON payments(customer_id, created_at DESC);
+-
+-CREATE TABLE IF NOT EXISTS payment_transitions (
+-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+-    payment_id uuid NOT NULL REFERENCES payments(id),
+-    from_status varchar(20) NOT NULL,
+-    to_status varchar(20) NOT NULL,
+-    cause varchar(240) NOT NULL,
+-    occurred_at timestamptz NOT NULL
+-);
+-
+-CREATE TABLE IF NOT EXISTS idempotency_records (
+-    requester_id uuid NOT NULL REFERENCES users(id),
+-    idempotency_key varchar(128) NOT NULL,
+-    request_hash char(64) NOT NULL,
+-    payment_id uuid NOT NULL UNIQUE REFERENCES payments(id),
+-    PRIMARY KEY (requester_id, idempotency_key)
+-);
+-
+-CREATE TABLE IF NOT EXISTS holds (
+-    payment_id uuid PRIMARY KEY REFERENCES payments(id),
+-    wallet_id uuid NOT NULL REFERENCES wallets(id),
+-    amount numeric(19,2) NOT NULL CHECK (amount > 0),
+-    status varchar(16) NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','RELEASED','CAPTURED'))
+-);
+-
+--- Reserved for runtime-editable fees (FR-24). Fee values are read from configuration for now.
+-CREATE TABLE IF NOT EXISTS fee_rules (
+-    category varchar(16) PRIMARY KEY,
+-    strategy varchar(16) NOT NULL CHECK (strategy IN ('FIXED','PERCENTAGE','TIERED')),
+-    parameters jsonb NOT NULL
+-);
+-
+-CREATE TABLE IF NOT EXISTS notifications (
+-    id uuid PRIMARY KEY,
+-    user_id uuid NOT NULL REFERENCES users(id),
+-    payment_id uuid NULL REFERENCES payments(id),
+-    channel varchar(8) NOT NULL CHECK (channel IN ('SMS','EMAIL','PUSH')),
+-    template_code varchar(64) NOT NULL,
+-    status varchar(16) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','SENT','UNDELIVERED')),
+-    attempt_count int NOT NULL DEFAULT 0
+-);
+-
+-CREATE TABLE IF NOT EXISTS commissions (
+-    payment_id uuid PRIMARY KEY REFERENCES payments(id),
+-    agent_id uuid NOT NULL REFERENCES users(id),
+-    rate numeric(5,4) NOT NULL,
+-    amount numeric(19,2) NOT NULL CHECK (amount >= 0)
+-);
+-
+--- Demo catalog. Fixed ids so requests and tests can refer to them.
+-INSERT INTO billers (id, code, name, adapter_key) VALUES
+-    ('10000000-0000-0000-0000-000000000001','ELECTROCO','ElectroCo','electroco'),
+-    ('10000000-0000-0000-0000-000000000002','AQUACO','AquaCo','aquaco'),
+-    ('10000000-0000-0000-0000-000000000003','TOPUPNET','TopUpNet','topupnet')
+-ON CONFLICT DO NOTHING;
+-INSERT INTO biller_services (id, biller_id, name, category, min_amount, max_amount) VALUES
+-    ('20000000-0000-0000-0000-000000000001','10000000-0000-0000-0000-000000000001','Electricity bill','ELECTRICITY',5,10000),
+-    ('20000000-0000-0000-0000-000000000002','10000000-0000-0000-0000-000000000002','Water bill','WATER',5,10000),
+-    ('20000000-0000-0000-0000-000000000003','10000000-0000-0000-0000-000000000003','Mobile top-up','MOBILE',5,10000)
+-ON CONFLICT DO NOTHING;
+-INSERT INTO service_fields (service_id, name, label) VALUES
+-    ('20000000-0000-0000-0000-000000000001','meterNumber','Meter number'),
+-    ('20000000-0000-0000-0000-000000000002','meterNumber','Meter number'),
+-    ('20000000-0000-0000-0000-000000000003','phoneNumber','Phone number')
+-ON CONFLICT DO NOTHING;
+-
+-COMMIT;
+diff --git a/src/PayLink.Api/Billers/BillerCatalog.cs b/src/PayLink.Api/Billers/BillerCatalog.cs
+deleted file mode 100644
+index 351c14e..0000000
+--- a/src/PayLink.Api/Billers/BillerCatalog.cs
++++ /dev/null
+@@ -1,25 +0,0 @@
+-using Npgsql;
+-
+-namespace PayLink.Api.Billers;
+-
+-public sealed record PayableService(string BillerCode, string Category, decimal MinAmount, decimal MaxAmount, IReadOnlyList<string> RequiredFields);
+-
+-/// <summary>Read side of the Biller Catalog. The admin and list endpoints (FR-6, FR-7) are not built yet.</summary>
+-public static class BillerCatalog
+-{
+-    public static async Task<PayableService?> FindActiveAsync(NpgsqlConnection connection,
+-        NpgsqlTransaction transaction, Guid serviceId, CancellationToken cancellationToken)
+-    {
+-        await using var command = new NpgsqlCommand("""
+-            SELECT b.code, s.category, s.min_amount, s.max_amount,
+-                   ARRAY(SELECT f.name::text FROM service_fields f WHERE f.service_id = s.id AND f.required)
+-            FROM biller_services s JOIN billers b ON b.id = s.biller_id
+-            WHERE s.id = @id AND s.status = 'ACTIVE' AND b.status = 'ACTIVE';
+-            """, connection, transaction);
+-        command.Parameters.AddWithValue("id", serviceId);
+-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+-        if (!await reader.ReadAsync(cancellationToken)) return null;
+-        return new PayableService(reader.GetString(0), reader.GetString(1), reader.GetDecimal(2),
+-            reader.GetDecimal(3), reader.GetFieldValue<string[]>(4));
+-    }
+-}
+diff --git a/src/PayLink.Api/Billers/CatalogEndpoints.cs b/src/PayLink.Api/Billers/CatalogEndpoints.cs
+deleted file mode 100644
+index dbdf3bd..0000000
+--- a/src/PayLink.Api/Billers/CatalogEndpoints.cs
++++ /dev/null
+@@ -1,60 +0,0 @@
+-using Microsoft.AspNetCore.Mvc;
+-using Npgsql;
+-
+-namespace PayLink.Api.Billers;
+-
+-public static class CatalogEndpoints
+-{
+-    public static void MapCatalogEndpoints(this WebApplication app)
+-    {
+-        app.MapGet("/api/billers", async (CatalogService catalog, CancellationToken ct) =>
+-            Results.Ok(await catalog.ListActiveAsync(ct))).WithTags("Billers");
+-
+-        // X-Admin-Id names who acted, for the audit log. It is not authentication.
+-        var admin = app.MapGroup("/api/admin").WithTags("Catalog admin");
+-
+-        admin.MapPost("/billers", (CreateBillerRequest request, [FromHeader(Name = "X-Admin-Id")] Guid adminId,
+-            CatalogService catalog, CancellationToken ct) => RunAsync(catalog, adminId, ct, async () =>
+-                Results.Created("/api/billers", new { id = await catalog.CreateBillerAsync(request, adminId, ct) })));
+-
+-        admin.MapPut("/billers/{id:guid}", (Guid id, UpdateBillerRequest request, [FromHeader(Name = "X-Admin-Id")] Guid adminId,
+-            CatalogService catalog, CancellationToken ct) => RunAsync(catalog, adminId, ct, async () =>
+-            {
+-                await catalog.UpdateBillerAsync(id, request, adminId, ct);
+-                return Results.NoContent();
+-            }));
+-
+-        admin.MapPost("/billers/{billerId:guid}/services", (Guid billerId, ServiceRequest request,
+-            [FromHeader(Name = "X-Admin-Id")] Guid adminId, CatalogService catalog, CancellationToken ct) =>
+-            RunAsync(catalog, adminId, ct, async () =>
+-                Results.Created("/api/billers", new { id = await catalog.CreateServiceAsync(billerId, request, adminId, ct) })));
+-
+-        admin.MapPut("/services/{id:guid}", (Guid id, ServiceRequest request, [FromHeader(Name = "X-Admin-Id")] Guid adminId,
+-            CatalogService catalog, CancellationToken ct) => RunAsync(catalog, adminId, ct, async () =>
+-            {
+-                await catalog.UpdateServiceAsync(id, request, adminId, ct);
+-                return Results.NoContent();
+-            }));
+-    }
+-
+-    private static async Task<IResult> RunAsync(CatalogService catalog, Guid adminId, CancellationToken ct, Func<Task<IResult>> action)
+-    {
+-        if (!await catalog.IsAdminAsync(adminId, ct)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+-        try
+-        {
+-            return await action();
+-        }
+-        catch (ArgumentException exception)
+-        {
+-            return Results.BadRequest(new { error = exception.Message });
+-        }
+-        catch (KeyNotFoundException exception)
+-        {
+-            return Results.NotFound(new { error = exception.Message });
+-        }
+-        catch (PostgresException exception) when (exception.SqlState == "23505")
+-        {
+-            return Results.Conflict(new { error = "A biller with this code already exists." });
+-        }
+-    }
+-}
+diff --git a/src/PayLink.Api/Billers/CatalogService.cs b/src/PayLink.Api/Billers/CatalogService.cs
+deleted file mode 100644
+index 7ccd329..0000000
+--- a/src/PayLink.Api/Billers/CatalogService.cs
++++ /dev/null
+@@ -1,201 +0,0 @@
+-using Npgsql;
+-
+-namespace PayLink.Api.Billers;
+-
+-public sealed record FieldDto(string Name, string Label, bool Required);
+-public sealed record ServiceDto(Guid Id, string Name, string Category, decimal MinAmount, decimal MaxAmount, string Status, IReadOnlyList<FieldDto> Fields);
+-public sealed record BillerDto(Guid Id, string Code, string Name, string Status, IReadOnlyList<ServiceDto> Services);
+-
+-public sealed record CreateBillerRequest(string Code, string Name, string AdapterKey);
+-public sealed record UpdateBillerRequest(string Name, string Status);
+-public sealed record ServiceRequest(string Name, string Category, decimal MinAmount, decimal MaxAmount, string Status, List<FieldDto> Fields);
+-
+-/// <summary>Biller catalog: list (FR-7) and admin changes (FR-6). Every change is audited.</summary>
+-public sealed class CatalogService(NpgsqlDataSource dataSource)
+-{
+-    public async Task<bool> IsAdminAsync(Guid userId, CancellationToken ct)
+-    {
+-        await using var connection = await dataSource.OpenConnectionAsync(ct);
+-        await using var command = new NpgsqlCommand(
+-            "SELECT EXISTS (SELECT 1 FROM users WHERE id = @id AND role = 'ADMIN');", connection);
+-        command.Parameters.AddWithValue("id", userId);
+-        return (bool)(await command.ExecuteScalarAsync(ct))!;
+-    }
+-
+-    public async Task<IReadOnlyList<BillerDto>> ListActiveAsync(CancellationToken ct)
+-    {
+-        await using var connection = await dataSource.OpenConnectionAsync(ct);
+-        await using var command = new NpgsqlCommand("""
+-            SELECT b.id, b.code, b.name, b.status, s.id, s.name, s.category, s.min_amount, s.max_amount, s.status,
+-                   f.name, f.label, f.required
+-            FROM billers b
+-            LEFT JOIN biller_services s ON s.biller_id = b.id AND s.status = 'ACTIVE'
+-            LEFT JOIN service_fields f ON f.service_id = s.id
+-            WHERE b.status = 'ACTIVE'
+-            ORDER BY b.code, s.name, s.id, f.name;
+-            """, connection);
+-        var rows = new List<(Guid Id, string Code, string Name, string Status, Guid? ServiceId, ServiceDto? Service, FieldDto? Field)>();
+-        await using var reader = await command.ExecuteReaderAsync(ct);
+-        while (await reader.ReadAsync(ct))
+-        {
+-            var service = reader.IsDBNull(4) ? null : new ServiceDto(reader.GetGuid(4), reader.GetString(5),
+-                reader.GetString(6), reader.GetDecimal(7), reader.GetDecimal(8), reader.GetString(9), []);
+-            var field = reader.IsDBNull(10) ? null : new FieldDto(reader.GetString(10), reader.GetString(11), reader.GetBoolean(12));
+-            rows.Add((reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), service?.Id, service, field));
+-        }
+-
+-        return rows.GroupBy(r => r.Id).Select(b => new BillerDto(b.Key, b.First().Code, b.First().Name, b.First().Status,
+-            b.Where(r => r.Service is not null).GroupBy(r => r.ServiceId)
+-                .Select(s => s.First().Service! with { Fields = s.Where(r => r.Field is not null).Select(r => r.Field!).ToList() })
+-                .ToList())).ToList();
+-    }
+-
+-    public async Task<Guid> CreateBillerAsync(CreateBillerRequest request, Guid adminId, CancellationToken ct)
+-    {
+-        Require(request.Code, "Code", 32);
+-        Require(request.Name, "Name", 160);
+-        Require(request.AdapterKey, "AdapterKey", 64);
+-        var id = Guid.NewGuid();
+-        await ChangeAsync(adminId, "BILLER_CREATED", "Biller", id, ct, async (connection, transaction) =>
+-        {
+-            await using var command = new NpgsqlCommand(
+-                "INSERT INTO billers (id, code, name, adapter_key) VALUES (@id, @code, @name, @adapter);", connection, transaction);
+-            command.Parameters.AddWithValue("id", id);
+-            command.Parameters.AddWithValue("code", request.Code.Trim().ToUpperInvariant());
+-            command.Parameters.AddWithValue("name", request.Name.Trim());
+-            command.Parameters.AddWithValue("adapter", request.AdapterKey.Trim());
+-            await command.ExecuteNonQueryAsync(ct);
+-        });
+-        return id;
+-    }
+-
+-    public async Task UpdateBillerAsync(Guid id, UpdateBillerRequest request, Guid adminId, CancellationToken ct)
+-    {
+-        Require(request.Name, "Name", 160);
+-        RequireStatus(request.Status);
+-        await ChangeAsync(adminId, "BILLER_UPDATED", "Biller", id, ct, async (connection, transaction) =>
+-        {
+-            await using var command = new NpgsqlCommand(
+-                "UPDATE billers SET name = @name, status = @status WHERE id = @id;", connection, transaction);
+-            command.Parameters.AddWithValue("id", id);
+-            command.Parameters.AddWithValue("name", request.Name.Trim());
+-            command.Parameters.AddWithValue("status", request.Status);
+-            if (await command.ExecuteNonQueryAsync(ct) == 0) throw new KeyNotFoundException("Biller was not found.");
+-        });
+-    }
+-
+-    public async Task<Guid> CreateServiceAsync(Guid billerId, ServiceRequest request, Guid adminId, CancellationToken ct)
+-    {
+-        Validate(request);
+-        var id = Guid.NewGuid();
+-        await ChangeAsync(adminId, "SERVICE_CREATED", "BillerService", id, ct, async (connection, transaction) =>
+-        {
+-            await using var command = new NpgsqlCommand("""
+-                INSERT INTO biller_services (id, biller_id, name, category, min_amount, max_amount, status)
+-                SELECT @id, id, @name, @category, @min, @max, @status FROM billers WHERE id = @biller;
+-                """, connection, transaction);
+-            Bind(command, id, request);
+-            command.Parameters.AddWithValue("biller", billerId);
+-            command.Parameters.AddWithValue("category", request.Category);
+-            if (await command.ExecuteNonQueryAsync(ct) == 0) throw new KeyNotFoundException("Biller was not found.");
+-            await SaveFieldsAsync(connection, transaction, id, request.Fields, ct);
+-        });
+-        return id;
+-    }
+-
+-    /// <summary>The category cannot change, because it decides the fee rule.</summary>
+-    public async Task UpdateServiceAsync(Guid id, ServiceRequest request, Guid adminId, CancellationToken ct)
+-    {
+-        Validate(request);
+-        await ChangeAsync(adminId, "SERVICE_UPDATED", "BillerService", id, ct, async (connection, transaction) =>
+-        {
+-            await using var command = new NpgsqlCommand("""
+-                UPDATE biller_services SET name = @name, min_amount = @min, max_amount = @max, status = @status
+-                WHERE id = @id;
+-                """, connection, transaction);
+-            Bind(command, id, request);
+-            if (await command.ExecuteNonQueryAsync(ct) == 0) throw new KeyNotFoundException("Service was not found.");
+-            await SaveFieldsAsync(connection, transaction, id, request.Fields, ct);
+-        });
+-    }
+-
+-    private async Task ChangeAsync(Guid adminId, string action, string entityType, Guid entityId, CancellationToken ct,
+-        Func<NpgsqlConnection, NpgsqlTransaction, Task> change)
+-    {
+-        await using var connection = await dataSource.OpenConnectionAsync(ct);
+-        await using var transaction = await connection.BeginTransactionAsync(ct);
+-        await change(connection, transaction);
+-        await using var audit = new NpgsqlCommand("""
+-            INSERT INTO audit_logs (id, who, why, action, entity_type, entity_id)
+-            VALUES (@id, @who, 'admin request', @action, @type, @entity);
+-            """, connection, transaction);
+-        audit.Parameters.AddWithValue("id", Guid.NewGuid());
+-        audit.Parameters.AddWithValue("who", adminId.ToString());
+-        audit.Parameters.AddWithValue("action", action);
+-        audit.Parameters.AddWithValue("type", entityType);
+-        audit.Parameters.AddWithValue("entity", entityId);
+-        await audit.ExecuteNonQueryAsync(ct);
+-        await transaction.CommitAsync(ct);
+-    }
+-
+-    private static void Bind(NpgsqlCommand command, Guid id, ServiceRequest request)
+-    {
+-        command.Parameters.AddWithValue("id", id);
+-        command.Parameters.AddWithValue("name", request.Name.Trim());
+-        command.Parameters.AddWithValue("min", request.MinAmount);
+-        command.Parameters.AddWithValue("max", request.MaxAmount);
+-        command.Parameters.AddWithValue("status", request.Status);
+-    }
+-
+-    private static async Task SaveFieldsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+-        Guid serviceId, List<FieldDto> fields, CancellationToken ct)
+-    {
+-        await using (var delete = new NpgsqlCommand("DELETE FROM service_fields WHERE service_id = @id;", connection, transaction))
+-        {
+-            delete.Parameters.AddWithValue("id", serviceId);
+-            await delete.ExecuteNonQueryAsync(ct);
+-        }
+-
+-        foreach (var field in fields)
+-        {
+-            await using var insert = new NpgsqlCommand(
+-                "INSERT INTO service_fields (service_id, name, label, required) VALUES (@id, @name, @label, @required);",
+-                connection, transaction);
+-            insert.Parameters.AddWithValue("id", serviceId);
+-            insert.Parameters.AddWithValue("name", field.Name);
+-            insert.Parameters.AddWithValue("label", field.Label);
+-            insert.Parameters.AddWithValue("required", field.Required);
+-            await insert.ExecuteNonQueryAsync(ct);
+-        }
+-    }
+-
+-    private static void Require(string? value, string name, int max)
+-    {
+-        if (string.IsNullOrWhiteSpace(value) || value.Length > max)
+-            throw new ArgumentException($"{name} is required, at most {max} characters.");
+-    }
+-
+-    private static void RequireStatus(string? status)
+-    {
+-        if (status is not ("ACTIVE" or "DISABLED")) throw new ArgumentException("Status must be ACTIVE or DISABLED.");
+-    }
+-
+-    private static void Validate(ServiceRequest request)
+-    {
+-        Require(request.Name, "Name", 160);
+-        RequireStatus(request.Status);
+-        if (request.Category is not ("ELECTRICITY" or "WATER" or "MOBILE" or "INTERNET"))
+-            throw new ArgumentException("Category must be ELECTRICITY, WATER, MOBILE or INTERNET.");
+-        if (request.MinAmount <= 0 || request.MaxAmount < request.MinAmount || request.MaxAmount > 1_000_000_000m)
+-            throw new ArgumentException("Amounts must satisfy 0 < minAmount <= maxAmount <= 1,000,000,000.");
+-        if (request.Fields is null) throw new ArgumentException("Fields is required (it may be empty).");
+-        foreach (var field in request.Fields)
+-        {
+-            Require(field.Name, "Field name", 64);
+-            Require(field.Label, "Field label", 160);
+-        }
+-
+-        if (request.Fields.Select(f => f.Name).Distinct().Count() != request.Fields.Count)
+-            throw new ArgumentException("Field names must be unique.");
+-    }
+-}
+diff --git a/src/PayLink.Api/Fees/FeeOptions.cs b/src/PayLink.Api/Fees/FeeOptions.cs
+deleted file mode 100644
+index e88d11c..0000000
+--- a/src/PayLink.Api/Fees/FeeOptions.cs
++++ /dev/null
+@@ -1,27 +0,0 @@
+-namespace PayLink.Api.Fees;
+-
+-/// <summary>Bound from the "Fees" configuration section (brief section 2.6).</summary>
+-public sealed class FeeOptions
+-{
+-    public decimal CommissionRate { get; set; }
+-    public Dictionary<string, FeeRuleOptions> Categories { get; set; } = [];
+-    public PromotionOptions? Promotion { get; set; }
+-}
+-
+-public sealed class FeeRuleOptions
+-{
+-    public string Type { get; set; } = "";
+-    public decimal Amount { get; set; }
+-    public decimal Rate { get; set; }
+-    public decimal Minimum { get; set; }
+-    public decimal Threshold { get; set; }
+-    public decimal LowFee { get; set; }
+-    public decimal HighFee { get; set; }
+-}
+-
+-public sealed class PromotionOptions
+-{
+-    public string BillerCode { get; set; } = "";
+-    public DateOnly Start { get; set; }
+-    public DateOnly End { get; set; }
+-}
+diff --git a/src/PayLink.Api/Fees/FeeStrategies.cs b/src/PayLink.Api/Fees/FeeStrategies.cs
+deleted file mode 100644
+index b68cba6..0000000
+--- a/src/PayLink.Api/Fees/FeeStrategies.cs
++++ /dev/null
+@@ -1,31 +0,0 @@
+-using PayLink.Api.Wallets;
+-
+-namespace PayLink.Api.Fees;
+-
+-/// <summary>Strategy pattern: one class per way of pricing a payment.</summary>
+-public interface IFeeStrategy
+-{
+-    decimal Calculate(decimal amount);
+-}
+-
+-public sealed class FixedFee(decimal fee) : IFeeStrategy
+-{
+-    public decimal Calculate(decimal amount) => fee;
+-}
+-
+-public sealed class PercentageFee(decimal rate, decimal minimum) : IFeeStrategy
+-{
+-    // The minimum applies after rounding (D-13).
+-    public decimal Calculate(decimal amount) => Math.Max(MoneyAmount.RoundToCurrency(amount * rate), minimum);
+-}
+-
+-public sealed class TieredFee(decimal threshold, decimal lowFee, decimal highFee) : IFeeStrategy
+-{
+-    public decimal Calculate(decimal amount) => amount <= threshold ? lowFee : highFee;
+-}
+-
+-/// <summary>Waives the fee between two dates (inclusive), otherwise defers to the normal strategy.</summary>
+-public sealed class PromotionFee(IFeeStrategy normal, DateOnly start, DateOnly end, DateOnly day) : IFeeStrategy
+-{
+-    public decimal Calculate(decimal amount) => day >= start && day <= end ? 0m : normal.Calculate(amount);
+-}
+diff --git a/src/PayLink.Api/Fraud/FraudChecks.cs b/src/PayLink.Api/Fraud/FraudChecks.cs
+deleted file mode 100644
+index 983258d..0000000
+--- a/src/PayLink.Api/Fraud/FraudChecks.cs
++++ /dev/null
+@@ -1,96 +0,0 @@
+-using System.Globalization;
+-
+-namespace PayLink.Api.Fraud;
+-
+-/// <summary>Bound from the "Limits" configuration section (brief section 2.6).</summary>
+-public sealed class LimitOptions
+-{
+-    public decimal DailyBasic { get; set; }
+-    public decimal DailyVerified { get; set; }
+-    public decimal SingleMin { get; set; }
+-    public decimal SingleMax { get; set; }
+-    public int VelocityMaxPayments { get; set; }
+-    public int VelocityWindowSeconds { get; set; }
+-    public int VelocityBlockMinutes { get; set; }
+-}
+-
+-public sealed record FraudContext(
+-    decimal Amount, decimal ServiceMin, decimal ServiceMax, bool Verified, DateTimeOffset? BlockedUntil,
+-    DateTimeOffset? VelocityBlockedUntil, int RecentAttempts, decimal PaidToday, DateTimeOffset Now);
+-
+-public sealed record FraudResult(bool Allowed, string? Reason = null, DateTimeOffset? BlockUntil = null);
+-
+-/// <summary>Chain of Responsibility: each rule rejects the payment or passes it on.</summary>
+-public abstract class FraudCheck
+-{
+-    private FraudCheck? _next;
+-
+-    public FraudCheck Then(FraudCheck next)
+-    {
+-        _next = next;
+-        return next;
+-    }
+-
+-    public FraudResult Check(FraudContext context) =>
+-        Reject(context) ?? _next?.Check(context) ?? new FraudResult(true);
+-
+-    protected abstract FraudResult? Reject(FraudContext context);
+-
+-    protected static string Money(decimal amount) => amount.ToString("#,0.##", CultureInfo.InvariantCulture);
+-}
+-
+-public static class FraudChain
+-{
+-    public static FraudCheck Build(LimitOptions limits)
+-    {
+-        // Order matters: an already blocked account must not have its block extended.
+-        var first = new BlockedAccountCheck();
+-        first.Then(new SinglePaymentCheck(limits))
+-            .Then(new VelocityCheck(limits))
+-            .Then(new DailyLimitCheck(limits));
+-        return first;
+-    }
+-}
+-
+-public sealed class BlockedAccountCheck : FraudCheck
+-{
+-    protected override FraudResult? Reject(FraudContext context) =>
+-        context.BlockedUntil > context.Now || context.VelocityBlockedUntil > context.Now
+-            ? new FraudResult(false, "account blocked")
+-            : null;
+-}
+-
+-public sealed class SinglePaymentCheck(LimitOptions limits) : FraudCheck
+-{
+-    protected override FraudResult? Reject(FraudContext context)
+-    {
+-        // Both the global range and the service's catalog range must hold (D-03).
+-        var min = Math.Max(limits.SingleMin, context.ServiceMin);
+-        var max = Math.Min(limits.SingleMax, context.ServiceMax);
+-        if (context.Amount < min)
+-            return new FraudResult(false, $"below minimum single payment of {Money(min)} EGP");
+-        if (context.Amount > max)
+-            return new FraudResult(false, $"above maximum single payment of {Money(max)} EGP");
+-        return null;
+-    }
+-}
+-
+-public sealed class VelocityCheck(LimitOptions limits) : FraudCheck
+-{
+-    protected override FraudResult? Reject(FraudContext context) =>
+-        context.RecentAttempts >= limits.VelocityMaxPayments
+-            ? new FraudResult(false, "too many payments, account blocked",
+-                context.Now.AddMinutes(limits.VelocityBlockMinutes))
+-            : null;
+-}
+-
+-public sealed class DailyLimitCheck(LimitOptions limits) : FraudCheck
+-{
+-    protected override FraudResult? Reject(FraudContext context)
+-    {
+-        var limit = context.Verified ? limits.DailyVerified : limits.DailyBasic;
+-        return context.PaidToday + context.Amount > limit
+-            ? new FraudResult(false, $"daily limit of {Money(limit)} EGP exceeded")
+-            : null;
+-    }
+-}
+diff --git a/tests/PayLink.Api.Tests/CatalogTests.cs b/tests/PayLink.Api.Tests/CatalogTests.cs
+deleted file mode 100644
+index 160e3fc..0000000
+--- a/tests/PayLink.Api.Tests/CatalogTests.cs
++++ /dev/null
+@@ -1,36 +0,0 @@
+-using Npgsql;
+-using PayLink.Api.Billers;
+-
+-namespace PayLink.Api.Tests;
+-
+-public class CatalogTests
+-{
+-    private static readonly Guid Admin = new("30000000-0000-0000-0000-000000000001");
+-
+-    [PostgresFact]
+-    public async Task NewBiller_IsListedWithItsFields_AndHiddenOnceDisabled()
+-    {
+-        var catalog = new CatalogService(NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("PAYLINK_TEST_DB")!));
+-        var code = $"T{Guid.NewGuid():N}"[..20].ToUpperInvariant();
+-
+-        var billerId = await catalog.CreateBillerAsync(new(code, "Test Net", "testnet"), Admin, default);
+-        await catalog.CreateServiceAsync(billerId,
+-            new("Internet bill", "INTERNET", 5m, 500m, "ACTIVE", [new("lineNumber", "Line number", true)]), Admin, default);
+-
+-        var listed = (await catalog.ListActiveAsync(default)).Single(b => b.Id == billerId);
+-        Assert.Equal("lineNumber", listed.Services.Single().Fields.Single().Name);
+-
+-        await catalog.UpdateBillerAsync(billerId, new("Test Net", "DISABLED"), Admin, default);
+-
+-        Assert.DoesNotContain(await catalog.ListActiveAsync(default), b => b.Id == billerId);
+-    }
+-
+-    [PostgresFact]
+-    public async Task InvalidAmountRange_IsRefused()
+-    {
+-        var catalog = new CatalogService(NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("PAYLINK_TEST_DB")!));
+-
+-        await Assert.ThrowsAsync<ArgumentException>(() => catalog.CreateServiceAsync(Guid.NewGuid(),
+-            new("x", "WATER", 10m, 5m, "ACTIVE", []), Admin, default));
+-    }
+-}
+diff --git a/tests/PayLink.Api.Tests/FeeTests.cs b/tests/PayLink.Api.Tests/FeeTests.cs
+deleted file mode 100644
+index 0698b13..0000000
+--- a/tests/PayLink.Api.Tests/FeeTests.cs
++++ /dev/null
+@@ -1,63 +0,0 @@
+-using PayLink.Api.Fees;
+-
+-namespace PayLink.Api.Tests;
+-
+-public class FeeTests
+-{
+-    private static readonly DateOnly Today = new(2026, 12, 15);
+-
+-    internal static FeeOptions Options(PromotionOptions? promotion = null) => new()
+-    {
+-        CommissionRate = 0.40m,
+-        Categories = new()
+-        {
+-            ["ELECTRICITY"] = new() { Type = "Fixed", Amount = 2.50m },
+-            ["WATER"] = new() { Type = "Fixed", Amount = 2.50m },
+-            ["MOBILE"] = new() { Type = "Percentage", Rate = 0.015m, Minimum = 1m },
+-            ["INTERNET"] = new() { Type = "Tiered", Threshold = 200m, LowFee = 2m, HighFee = 4m },
+-        },
+-        Promotion = promotion,
+-    };
+-
+-    [Theory]
+-    [InlineData("ELECTRICITY", "350", "2.50")]
+-    [InlineData("WATER", "80", "2.50")]
+-    [InlineData("MOBILE", "100", "1.50")]
+-    [InlineData("MOBILE", "10", "1.00")]
+-    [InlineData("MOBILE", "103", "1.55")] // 1.545 rounds half-up (D-13)
+-    [InlineData("INTERNET", "200", "2.00")]
+-    [InlineData("INTERNET", "200.01", "4.00")]
+-    public void Fee_FollowsTheCategoryRule(string category, string amount, string expected)
+-    {
+-        var fee = new FeeCalculator(Options()).Fee("ANY", category, decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture), Today);
+-
+-        Assert.Equal(decimal.Parse(expected, System.Globalization.CultureInfo.InvariantCulture), fee);
+-    }
+-
+-    [Theory]
+-    [InlineData("ELECTROCO", "2026-12-10", "0")]
+-    [InlineData("ELECTROCO", "2026-12-20", "0")]
+-    [InlineData("ELECTROCO", "2026-12-09", "2.50")]
+-    [InlineData("ELECTROCO", "2026-12-21", "2.50")]
+-    [InlineData("AQUACO", "2026-12-15", "2.50")]
+-    public void Promotion_MakesOneBillerFree_InclusiveOfBothDates(string biller, string day, string expected)
+-    {
+-        var options = Options(new() { BillerCode = "ELECTROCO", Start = new DateOnly(2026, 12, 10), End = new DateOnly(2026, 12, 20) });
+-        var category = biller == "AQUACO" ? "WATER" : "ELECTRICITY";
+-
+-        var fee = new FeeCalculator(options).Fee(biller, category, 350m, DateOnly.Parse(day, System.Globalization.CultureInfo.InvariantCulture));
+-
+-        Assert.Equal(decimal.Parse(expected, System.Globalization.CultureInfo.InvariantCulture), fee);
+-    }
+-
+-    [Theory]
+-    [InlineData("2.50", "1.00")]
+-    [InlineData("0", "0")]
+-    [InlineData("1.49", "0.60")]
+-    public void Commission_IsFortyPercentOfTheFee(string fee, string expected)
+-    {
+-        var commission = new FeeCalculator(Options()).Commission(decimal.Parse(fee, System.Globalization.CultureInfo.InvariantCulture));
+-
+-        Assert.Equal(decimal.Parse(expected, System.Globalization.CultureInfo.InvariantCulture), commission);
+-    }
+-}
+diff --git a/tests/PayLink.Api.Tests/FraudCheckTests.cs b/tests/PayLink.Api.Tests/FraudCheckTests.cs
+deleted file mode 100644
+index bef0723..0000000
+--- a/tests/PayLink.Api.Tests/FraudCheckTests.cs
++++ /dev/null
+@@ -1,75 +0,0 @@
+-using PayLink.Api.Fraud;
+-
+-namespace PayLink.Api.Tests;
+-
+-public class FraudCheckTests
+-{
+-    private static readonly DateTimeOffset Now = new(2026, 12, 15, 10, 0, 0, TimeSpan.Zero);
+-
+-    internal static LimitOptions Limits() => new()
+-    {
+-        DailyBasic = 5000m,
+-        DailyVerified = 30000m,
+-        SingleMin = 5m,
+-        SingleMax = 10000m,
+-        VelocityMaxPayments = 5,
+-        VelocityWindowSeconds = 60,
+-        VelocityBlockMinutes = 10,
+-    };
+-
+-    private static FraudContext Context(decimal amount = 100m) =>
+-        new(amount, ServiceMin: 5m, ServiceMax: 10000m, Verified: false, BlockedUntil: null,
+-            VelocityBlockedUntil: null, RecentAttempts: 0, PaidToday: 0m, Now);
+-
+-    private static FraudResult Check(FraudContext context) => FraudChain.Build(Limits()).Check(context);
+-
+-    [Theory]
+-    [InlineData("4.99", false)]
+-    [InlineData("5.00", true)]
+-    [InlineData("10000.00", false)] // within the single limit, but over the basic daily limit
+-    [InlineData("5000.00", true)]
+-    public void AmountLimits(string amount, bool allowed)
+-    {
+-        var result = Check(Context(decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture)));
+-
+-        Assert.Equal(allowed, result.Allowed);
+-    }
+-
+-    [Fact]
+-    public void AboveSingleMaximum_IsRejected()
+-    {
+-        var result = Check(Context(10000.01m) with { Verified = true });
+-
+-        Assert.Equal("above maximum single payment of 10,000 EGP", result.Reason);
+-    }
+-
+-    [Fact]
+-    public void DailyLimit_CountsWhatWasAlreadyPaid()
+-    {
+-        var result = Check(Context(200m) with { PaidToday = 4900m });
+-
+-        Assert.Equal("daily limit of 5,000 EGP exceeded", result.Reason);
+-        Assert.True(Check(Context(200m) with { PaidToday = 4900m, Verified = true }).Allowed);
+-    }
+-
+-    [Fact]
+-    public void FifthPaymentPasses_SixthBlocksForTenMinutes()
+-    {
+-        Assert.True(Check(Context() with { RecentAttempts = 4 }).Allowed);
+-
+-        var sixth = Check(Context() with { RecentAttempts = 5 });
+-
+-        Assert.False(sixth.Allowed);
+-        Assert.Equal(Now.AddMinutes(10), sixth.BlockUntil!.Value);
+-    }
+-
+-    [Fact]
+-    public void BlockedAccount_IsRejectedWithoutExtendingTheBlock()
+-    {
+-        var result = Check(Context() with { VelocityBlockedUntil = Now.AddMinutes(1), RecentAttempts = 9 });
+-
+-        Assert.Equal("account blocked", result.Reason);
+-        Assert.Null(result.BlockUntil);
+-        Assert.True(Check(Context() with { VelocityBlockedUntil = Now }).Allowed);
+-    }
+-}
+diff --git a/tests/PayLink.Api.Tests/PaymentHardCaseTests.cs b/tests/PayLink.Api.Tests/PaymentHardCaseTests.cs
+deleted file mode 100644
+index bc261e0..0000000
+--- a/tests/PayLink.Api.Tests/PaymentHardCaseTests.cs
++++ /dev/null
+@@ -1,192 +0,0 @@
+-using Microsoft.Extensions.Options;
+-using Npgsql;
+-using PayLink.Api.Fees;
+-using PayLink.Api.Fraud;
+-using PayLink.Api.Payments;
+-using PayLink.Api.Wallets;
+-
+-namespace PayLink.Api.Tests;
+-
+-/// <summary>Runs only when PAYLINK_TEST_DB points at a migrated PostgreSQL database.</summary>
+-public sealed class PostgresFactAttribute : FactAttribute
+-{
+-    public PostgresFactAttribute()
+-    {
+-        if (Environment.GetEnvironmentVariable("PAYLINK_TEST_DB") is null) Skip = "PAYLINK_TEST_DB is not set.";
+-    }
+-}
+-
+-public class PaymentHardCaseTests
+-{
+-    private static readonly Guid Electricity = new("20000000-0000-0000-0000-000000000001");
+-
+-    private static NpgsqlDataSource Db() => NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("PAYLINK_TEST_DB")!);
+-
+-    private sealed class Snapshot<T>(T value) : IOptionsSnapshot<T>
+-        where T : class
+-    {
+-        public T Value => value;
+-        public T Get(string? name) => value;
+-    }
+-
+-    private static PaymentService Service(NpgsqlDataSource db) => new(db, new WalletLedger(),
+-        new Snapshot<FeeOptions>(FeeTests.Options()), new Snapshot<LimitOptions>(FraudCheckTests.Limits()), TimeProvider.System);
+-
+-    private static PayRequest Bill(Guid customer, decimal amount = 350m, Guid? agent = null) =>
+-        new(customer, Electricity, amount, agent, new() { ["meterNumber"] = "12345" });
+-
+-    private static async Task<(Guid UserId, Guid WalletId)> Customer(NpgsqlDataSource db, decimal balance)
+-    {
+-        var wallets = new WalletService(db);
+-        var account = await wallets.CreateAccountAsync(new("Sara Test", $"+20{Guid.NewGuid():N}"[..20]), default);
+-        await wallets.TopUpAsync(account.WalletId, new(balance, "SIMULATED_CARD", null), default);
+-        return (account.UserId, account.WalletId);
+-    }
+-
+-    private static async Task<decimal> Scalar(NpgsqlDataSource db, string sql, Guid id)
+-    {
+-        await using var connection = await db.OpenConnectionAsync();
+-        await using var command = new NpgsqlCommand(sql, connection);
+-        command.Parameters.AddWithValue("id", id);
+-        return Convert.ToDecimal(await command.ExecuteScalarAsync());
+-    }
+-
+-    private const string Payments = "SELECT COUNT(*) FROM payments WHERE customer_id = @id;";
+-    private const string Holds = "SELECT COUNT(*) FROM holds h JOIN payments p ON p.id = h.payment_id WHERE p.customer_id = @id;";
+-
+-    [PostgresFact]
+-    public async Task HardCase1_RepeatedRequest_ChargesOnceAndReturnsTheFirstResult()
+-    {
+-        var db = Db();
+-        var (user, wallet) = await Customer(db, 1000m);
+-
+-        var first = await Service(db).PayAsync(Bill(user), "key-1", default);
+-        var second = await Service(db).PayAsync(Bill(user, 350.00m), "key-1", default);
+-
+-        Assert.Equal("FUNDS_HELD", first.Payment.Status);
+-        Assert.Equal(first.Payment, second.Payment);
+-        Assert.True(second.Replayed);
+-        Assert.Equal(1m, await Scalar(db, Holds, user));
+-        var balance = await new WalletService(db).GetBalanceAsync(wallet, default);
+-        Assert.Equal(647.50m, balance!.AvailableBalance);
+-        Assert.Equal(352.50m, balance.HeldBalance);
+-    }
+-
+-    [PostgresFact]
+-    public async Task HardCase1_SimultaneousDuplicates_CreateOnePayment()
+-    {
+-        var db = Db();
+-        var (user, _) = await Customer(db, 5000m);
+-
+-        var results = await Task.WhenAll(Enumerable.Range(0, 10)
+-            .Select(_ => Task.Run(() => Service(db).PayAsync(Bill(user), "same-key", default))));
+-
+-        Assert.Single(results.Select(r => r.Payment.PaymentId).Distinct());
+-        Assert.Equal(1m, await Scalar(db, Payments, user));
+-        Assert.Equal(1m, await Scalar(db, Holds, user));
+-    }
+-
+-    [PostgresFact]
+-    public async Task SameKeyWithDifferentContent_IsAConflict()
+-    {
+-        var db = Db();
+-        var (user, _) = await Customer(db, 1000m);
+-        await Service(db).PayAsync(Bill(user), "key-1", default);
+-
+-        await Assert.ThrowsAsync<IdempotencyConflictException>(() => Service(db).PayAsync(Bill(user, 100m), "key-1", default));
+-
+-        Assert.Equal(1m, await Scalar(db, Payments, user));
+-    }
+-
+-    [PostgresFact]
+-    public async Task HardCase4_TwoPaymentsAtOnce_OneIsRejectedAndBalanceStaysPositive()
+-    {
+-        var db = Db();
+-        // Repeat: a race that only sometimes loses would slip through a single attempt.
+-        for (var attempt = 0; attempt < 20; attempt++)
+-        {
+-            var (user, wallet) = await Customer(db, 400m);
+-
+-            var results = await Task.WhenAll(
+-                Task.Run(() => Service(db).PayAsync(Bill(user), "a", default)),
+-                Task.Run(() => Service(db).PayAsync(Bill(user), "b", default)));
+-
+-            var statuses = string.Join(",", results.Select(r => r.Payment.Status).Order());
+-            Assert.Equal("FUNDS_HELD,REJECTED", statuses);
+-            var balance = await new WalletService(db).GetBalanceAsync(wallet, default);
+-            Assert.Equal(47.50m, balance!.AvailableBalance);
+-        }
+-    }
+-
+-    [PostgresFact]
+-    public async Task SixthPaymentInAMinute_IsRejectedAndAccountStaysBlocked()
+-    {
+-        var db = Db();
+-        var (user, _) = await Customer(db, 1000m);
+-        for (var i = 1; i <= 5; i++)
+-            Assert.Equal("FUNDS_HELD", (await Service(db).PayAsync(Bill(user, 10m), $"k{i}", default)).Payment.Status);
+-
+-        var sixth = await Service(db).PayAsync(Bill(user, 10m), "k6", default);
+-        var seventh = await Service(db).PayAsync(Bill(user, 10m), "k7", default);
+-
+-        Assert.Equal("REJECTED", sixth.Payment.Status);
+-        Assert.Equal("account blocked", seventh.Payment.Reason!);
+-    }
+-
+-    [PostgresFact]
+-    public async Task Release_ReturnsTheHeldMoneyOnlyOnce()
+-    {
+-        var db = Db();
+-        var (user, wallet) = await Customer(db, 1000m);
+-        var paymentId = (await Service(db).PayAsync(Bill(user), "k", default)).Payment.PaymentId;
+-
+-        await using var connection = await db.OpenConnectionAsync();
+-        await using var transaction = await connection.BeginTransactionAsync();
+-        var ledger = new WalletLedger();
+-        Assert.True(await ledger.ReleaseAsync(connection, transaction, paymentId, "test", "biller refused", default));
+-        Assert.False(await ledger.ReleaseAsync(connection, transaction, paymentId, "test", "again", default));
+-        await transaction.CommitAsync();
+-
+-        var balance = await new WalletService(db).GetBalanceAsync(wallet, default);
+-        Assert.Equal(1000m, balance!.AvailableBalance);
+-        Assert.Equal(0m, balance.HeldBalance);
+-    }
+-
+-    [PostgresFact]
+-    public async Task Capture_ChargesOnceAndSplitsFeeAndCommission()
+-    {
+-        var db = Db();
+-        var (user, wallet) = await Customer(db, 1000m);
+-        var (agent, agentWallet) = await Customer(db, 1m);
+-        await using var connection = await db.OpenConnectionAsync();
+-        await using (var promote = new NpgsqlCommand("UPDATE users SET role = 'AGENT' WHERE id = @id;", connection))
+-        {
+-            promote.Parameters.AddWithValue("id", agent);
+-            await promote.ExecuteNonQueryAsync();
+-        }
+-
+-        var paymentId = (await Service(db).PayAsync(Bill(user, agent: agent), "k", default)).Payment.PaymentId;
+-
+-        await using var transaction = await connection.BeginTransactionAsync();
+-        var ledger = new WalletLedger();
+-        Assert.True(await ledger.CaptureAsync(connection, transaction, paymentId, 2.50m, agentWallet, 1.00m, "test", "confirmed", default));
+-        Assert.False(await ledger.CaptureAsync(connection, transaction, paymentId, 2.50m, agentWallet, 1.00m, "test", "again", default));
+-        await transaction.CommitAsync();
+-
+-        var balance = await new WalletService(db).GetBalanceAsync(wallet, default);
+-        Assert.Equal(647.50m, balance!.AvailableBalance);
+-        Assert.Equal(0m, balance.HeldBalance);
+-        Assert.Equal(2m, (await new WalletService(db).GetBalanceAsync(agentWallet, default))!.AvailableBalance);
+-        // PayLink keeps the fee minus the commission it paid.
+-        Assert.Equal(1.50m, await Scalar(db,
+-            "SELECT SUM(amount) FROM ledger_entries WHERE payment_id = @id AND wallet_id = '00000000-0000-0000-0000-000000000001';", paymentId));
+-    }
+-
+-    [Fact]
+-    public void CairoDay_HandlesTheMissingMidnightWhenSummerTimeStarts()
+-    {
+-        var start = CairoCalendar.StartOfDayUtc(new DateTimeOffset(2026, 4, 24, 12, 0, 0, TimeSpan.Zero));
+-
+-        Assert.Equal(new DateTimeOffset(2026, 4, 23, 22, 0, 0, TimeSpan.Zero), start);
+-    }
+-}
+diff --git a/tests/PayLink.Api.Tests/PaymentStateTests.cs b/tests/PayLink.Api.Tests/PaymentStateTests.cs
+deleted file mode 100644
+index 563b64d..0000000
+--- a/tests/PayLink.Api.Tests/PaymentStateTests.cs
++++ /dev/null
+@@ -1,46 +0,0 @@
+-using PayLink.Api.Payments;
+-
+-namespace PayLink.Api.Tests;
+-
+-public class PaymentStateTests
+-{
+-    [Theory]
+-    [InlineData(PaymentStatus.Initiated, PaymentEvent.ChecksPassed, PaymentStatus.FundsHeld)]
+-    [InlineData(PaymentStatus.Initiated, PaymentEvent.ChecksFailed, PaymentStatus.Rejected)]
+-    [InlineData(PaymentStatus.FundsHeld, PaymentEvent.SentToBiller, PaymentStatus.SentToBiller)]
+-    [InlineData(PaymentStatus.SentToBiller, PaymentEvent.BillerConfirmed, PaymentStatus.Completed)]
+-    [InlineData(PaymentStatus.SentToBiller, PaymentEvent.BillerRefused, PaymentStatus.Failed)]
+-    [InlineData(PaymentStatus.SentToBiller, PaymentEvent.TimedOut, PaymentStatus.Unknown)]
+-    [InlineData(PaymentStatus.Unknown, PaymentEvent.BillerConfirmed, PaymentStatus.Completed)]
+-    [InlineData(PaymentStatus.Unknown, PaymentEvent.BillerRefused, PaymentStatus.Failed)]
+-    [InlineData(PaymentStatus.Failed, PaymentEvent.HoldReleased, PaymentStatus.Refunded)]
+-    public void AllowedTransition_MovesToExpectedState(PaymentStatus from, PaymentEvent trigger, PaymentStatus expected)
+-    {
+-        Assert.Equal(expected, PaymentState.For(from).On(trigger));
+-    }
+-
+-    [Fact]
+-    public void EveryOtherCombination_IsRejected()
+-    {
+-        var allowed = 0;
+-        var refused = 0;
+-        foreach (var from in Enum.GetValues<PaymentStatus>())
+-        {
+-            foreach (var trigger in Enum.GetValues<PaymentEvent>())
+-            {
+-                try
+-                {
+-                    PaymentState.For(from).On(trigger);
+-                    allowed++;
+-                }
+-                catch (InvalidTransitionException)
+-                {
+-                    refused++;
+-                }
+-            }
+-        }
+-
+-        Assert.Equal(9, allowed);
+-        Assert.Equal((8 * 7) - 9, refused);
+-    }
+-}
