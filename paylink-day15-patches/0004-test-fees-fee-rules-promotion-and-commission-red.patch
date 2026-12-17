@@ -1,0 +1,134 @@
+From b29a889ae500cd262aabfbf1406da312be0d7730 Mon Sep 17 00:00:00 2001
+From: "PayLink Team (AI-assisted)" <team@paylink.local>
+Date: Mon, 14 Dec 2026 00:22:36 +0000
+Subject: [PATCH 04/12] test(fees): fee rules, promotion and commission (red)
+
+AI: Claude
+---
+ src/PayLink.Api/Fees/FeeCalculator.cs |  8 ++++
+ src/PayLink.Api/Fees/FeeOptions.cs    | 27 ++++++++++++
+ tests/PayLink.Api.Tests/FeeTests.cs   | 63 +++++++++++++++++++++++++++
+ 3 files changed, 98 insertions(+)
+ create mode 100644 src/PayLink.Api/Fees/FeeCalculator.cs
+ create mode 100644 src/PayLink.Api/Fees/FeeOptions.cs
+ create mode 100644 tests/PayLink.Api.Tests/FeeTests.cs
+
+diff --git a/src/PayLink.Api/Fees/FeeCalculator.cs b/src/PayLink.Api/Fees/FeeCalculator.cs
+new file mode 100644
+index 0000000..02f0ab1
+--- /dev/null
++++ b/src/PayLink.Api/Fees/FeeCalculator.cs
+@@ -0,0 +1,8 @@
++namespace PayLink.Api.Fees;
++
++public sealed class FeeCalculator(FeeOptions options)
++{
++    public decimal Fee(string billerCode, string category, decimal amount, DateOnly day) => throw new NotImplementedException();
++
++    public decimal Commission(decimal fee) => throw new NotImplementedException();
++}
+diff --git a/src/PayLink.Api/Fees/FeeOptions.cs b/src/PayLink.Api/Fees/FeeOptions.cs
+new file mode 100644
+index 0000000..e88d11c
+--- /dev/null
++++ b/src/PayLink.Api/Fees/FeeOptions.cs
+@@ -0,0 +1,27 @@
++namespace PayLink.Api.Fees;
++
++/// <summary>Bound from the "Fees" configuration section (brief section 2.6).</summary>
++public sealed class FeeOptions
++{
++    public decimal CommissionRate { get; set; }
++    public Dictionary<string, FeeRuleOptions> Categories { get; set; } = [];
++    public PromotionOptions? Promotion { get; set; }
++}
++
++public sealed class FeeRuleOptions
++{
++    public string Type { get; set; } = "";
++    public decimal Amount { get; set; }
++    public decimal Rate { get; set; }
++    public decimal Minimum { get; set; }
++    public decimal Threshold { get; set; }
++    public decimal LowFee { get; set; }
++    public decimal HighFee { get; set; }
++}
++
++public sealed class PromotionOptions
++{
++    public string BillerCode { get; set; } = "";
++    public DateOnly Start { get; set; }
++    public DateOnly End { get; set; }
++}
+diff --git a/tests/PayLink.Api.Tests/FeeTests.cs b/tests/PayLink.Api.Tests/FeeTests.cs
+new file mode 100644
+index 0000000..b06ae9b
+--- /dev/null
++++ b/tests/PayLink.Api.Tests/FeeTests.cs
+@@ -0,0 +1,63 @@
++using PayLink.Api.Fees;
++
++namespace PayLink.Api.Tests;
++
++public class FeeTests
++{
++    private static readonly DateOnly Today = new(2026, 12, 15);
++
++    internal static FeeOptions Options(PromotionOptions? promotion = null) => new()
++    {
++        CommissionRate = 0.40m,
++        Categories = new()
++        {
++            ["ELECTRICITY"] = new() { Type = "Fixed", Amount = 2.50m },
++            ["WATER"] = new() { Type = "Fixed", Amount = 2.50m },
++            ["MOBILE"] = new() { Type = "Percentage", Rate = 0.015m, Minimum = 1m },
++            ["INTERNET"] = new() { Type = "Tiered", Threshold = 200m, LowFee = 2m, HighFee = 4m },
++        },
++        Promotion = promotion,
++    };
++
++    [Theory]
++    [InlineData("ELECTRICITY", "350", "2.50")]
++    [InlineData("WATER", "80", "2.50")]
++    [InlineData("MOBILE", "100", "1.50")]
++    [InlineData("MOBILE", "10", "1.00")]
++    [InlineData("MOBILE", "101", "1.52")]
++    [InlineData("INTERNET", "200", "2.00")]
++    [InlineData("INTERNET", "200.01", "4.00")]
++    public void Fee_FollowsTheCategoryRule(string category, string amount, string expected)
++    {
++        var fee = new FeeCalculator(Options()).Fee("ANY", category, decimal.Parse(amount, System.Globalization.CultureInfo.InvariantCulture), Today);
++
++        Assert.Equal(decimal.Parse(expected, System.Globalization.CultureInfo.InvariantCulture), fee);
++    }
++
++    [Theory]
++    [InlineData("ELECTROCO", "2026-12-10", "0")]
++    [InlineData("ELECTROCO", "2026-12-20", "0")]
++    [InlineData("ELECTROCO", "2026-12-09", "2.50")]
++    [InlineData("ELECTROCO", "2026-12-21", "2.50")]
++    [InlineData("AQUACO", "2026-12-15", "2.50")]
++    public void Promotion_MakesOneBillerFree_InclusiveOfBothDates(string biller, string day, string expected)
++    {
++        var options = Options(new() { BillerCode = "ELECTROCO", Start = new DateOnly(2026, 12, 10), End = new DateOnly(2026, 12, 20) });
++        var category = biller == "AQUACO" ? "WATER" : "ELECTRICITY";
++
++        var fee = new FeeCalculator(options).Fee(biller, category, 350m, DateOnly.Parse(day, System.Globalization.CultureInfo.InvariantCulture));
++
++        Assert.Equal(decimal.Parse(expected, System.Globalization.CultureInfo.InvariantCulture), fee);
++    }
++
++    [Theory]
++    [InlineData("2.50", "1.00")]
++    [InlineData("0", "0")]
++    [InlineData("1.49", "0.60")]
++    public void Commission_IsFortyPercentOfTheFee(string fee, string expected)
++    {
++        var commission = new FeeCalculator(Options()).Commission(decimal.Parse(fee, System.Globalization.CultureInfo.InvariantCulture));
++
++        Assert.Equal(decimal.Parse(expected, System.Globalization.CultureInfo.InvariantCulture), commission);
++    }
++}
+-- 
+2.43.0
+

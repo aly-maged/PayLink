@@ -1,0 +1,424 @@
+From d56551931192f876004ab73d18279ac5d43d44a5 Mon Sep 17 00:00:00 2001
+From: "PayLink Team (AI-assisted)" <team@paylink.local>
+Date: Mon, 14 Dec 2026 00:34:28 +0000
+Subject: [PATCH 12/12] feat(catalog): biller list and admin endpoints (FR-6,
+ FR-7), smoke test
+
+AI: Claude
+---
+ README.md                                   |   7 +
+ migrations/003_demo_admin.sql               |   4 +
+ scripts/smoke.sh                            |  25 +++
+ src/PayLink.Api/Billers/CatalogEndpoints.cs |  60 ++++++
+ src/PayLink.Api/Billers/CatalogService.cs   | 201 ++++++++++++++++++++
+ src/PayLink.Api/Program.cs                  |   3 +
+ tests/PayLink.Api.Tests/CatalogTests.cs     |  36 ++++
+ 7 files changed, 336 insertions(+)
+ create mode 100644 migrations/003_demo_admin.sql
+ create mode 100755 scripts/smoke.sh
+ create mode 100644 src/PayLink.Api/Billers/CatalogEndpoints.cs
+ create mode 100644 src/PayLink.Api/Billers/CatalogService.cs
+ create mode 100644 tests/PayLink.Api.Tests/CatalogTests.cs
+
+diff --git a/README.md b/README.md
+index b0914b6..7319a48 100644
+--- a/README.md
++++ b/README.md
+@@ -20,5 +20,12 @@ Endpoints:
+ - `POST /api/payments` (needs an `Idempotency-Key` header; holds the money, the biller call is not built yet)
+ - `GET /api/payments/{paymentId}`
+ - `GET /health`
++- `GET /api/billers`
++- `POST /api/admin/billers`, `PUT /api/admin/billers/{id}`
++- `POST /api/admin/billers/{billerId}/services`, `PUT /api/admin/services/{id}`
++
++Admin calls need the header `X-Admin-Id: 30000000-0000-0000-0000-000000000001` (demo admin).
++
++Smoke test a running stack with `./scripts/smoke.sh`.
+ 
+ This is a coursework development slice. Authentication and authorization are not implemented yet; do not expose wallet endpoints publicly until wallet ownership checks are added.
+diff --git a/migrations/003_demo_admin.sql b/migrations/003_demo_admin.sql
+new file mode 100644
+index 0000000..f789cf8
+--- /dev/null
++++ b/migrations/003_demo_admin.sql
+@@ -0,0 +1,4 @@
++-- Local demo admin so the catalog endpoints can be tried. Remove once real login exists.
++INSERT INTO users (id, role, phone_number, full_name)
++VALUES ('30000000-0000-0000-0000-000000000001', 'ADMIN', '+200000000000', 'Demo Admin')
++ON CONFLICT DO NOTHING;
+diff --git a/scripts/smoke.sh b/scripts/smoke.sh
+new file mode 100755
+index 0000000..0c7d1e0
+--- /dev/null
++++ b/scripts/smoke.sh
+@@ -0,0 +1,25 @@
++#!/usr/bin/env bash
++# End-to-end check against a running stack: docker compose up --build, then ./scripts/smoke.sh
++set -euo pipefail
++API="${API:-http://localhost:5100}"
++
++post() { curl --silent --show-error -H 'content-type: application/json' "$@"; }
++field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
++check() { if [[ "$2" == *"$3"* ]]; then echo "PASS $1"; else echo "FAIL $1: $2"; exit 1; fi; }
++
++check "health" "$(post "$API/health")" '"healthy"'
++check "biller list" "$(post "$API/api/billers")" 'ELECTROCO'
++
++account="$(post "$API/api/accounts" -d "{\"fullName\":\"Smoke Test\",\"phoneNumber\":\"+20$(date +%s)$RANDOM\"}")"
++user="$(echo "$account" | field userId)"
++wallet="$(echo "$account" | field walletId)"
++check "create account" "$account" 'BASIC'
++check "top up" "$(post "$API/api/wallets/$wallet/top-ups" -d '{"amount":400,"method":"SIMULATED_CARD"}')" 'TOP_UP'
++
++body="{\"customerId\":\"$user\",\"serviceId\":\"20000000-0000-0000-0000-000000000001\",\"amount\":350,\"inputs\":{\"meterNumber\":\"12345\"}}"
++first="$(post "$API/api/payments" -H 'Idempotency-Key: smoke-1' -d "$body")"
++check "pay holds the money" "$first" 'FUNDS_HELD'
++again="$(post "$API/api/payments" -H 'Idempotency-Key: smoke-1' -d "$body")"
++check "repeat returns same payment" "$again" "$(echo "$first" | field paymentId)"
++check "second payment rejected" "$(post "$API/api/payments" -H 'Idempotency-Key: smoke-2' -d "$body")" 'insufficient funds'
++check "balance" "$(post "$API/api/wallets/$wallet")" '"availableBalance":47.5'
+diff --git a/src/PayLink.Api/Billers/CatalogEndpoints.cs b/src/PayLink.Api/Billers/CatalogEndpoints.cs
+new file mode 100644
+index 0000000..dbdf3bd
+--- /dev/null
++++ b/src/PayLink.Api/Billers/CatalogEndpoints.cs
+@@ -0,0 +1,60 @@
++using Microsoft.AspNetCore.Mvc;
++using Npgsql;
++
++namespace PayLink.Api.Billers;
++
++public static class CatalogEndpoints
++{
++    public static void MapCatalogEndpoints(this WebApplication app)
++    {
++        app.MapGet("/api/billers", async (CatalogService catalog, CancellationToken ct) =>
++            Results.Ok(await catalog.ListActiveAsync(ct))).WithTags("Billers");
++
++        // X-Admin-Id names who acted, for the audit log. It is not authentication.
++        var admin = app.MapGroup("/api/admin").WithTags("Catalog admin");
++
++        admin.MapPost("/billers", (CreateBillerRequest request, [FromHeader(Name = "X-Admin-Id")] Guid adminId,
++            CatalogService catalog, CancellationToken ct) => RunAsync(catalog, adminId, ct, async () =>
++                Results.Created("/api/billers", new { id = await catalog.CreateBillerAsync(request, adminId, ct) })));
++
++        admin.MapPut("/billers/{id:guid}", (Guid id, UpdateBillerRequest request, [FromHeader(Name = "X-Admin-Id")] Guid adminId,
++            CatalogService catalog, CancellationToken ct) => RunAsync(catalog, adminId, ct, async () =>
++            {
++                await catalog.UpdateBillerAsync(id, request, adminId, ct);
++                return Results.NoContent();
++            }));
++
++        admin.MapPost("/billers/{billerId:guid}/services", (Guid billerId, ServiceRequest request,
++            [FromHeader(Name = "X-Admin-Id")] Guid adminId, CatalogService catalog, CancellationToken ct) =>
++            RunAsync(catalog, adminId, ct, async () =>
++                Results.Created("/api/billers", new { id = await catalog.CreateServiceAsync(billerId, request, adminId, ct) })));
++
++        admin.MapPut("/services/{id:guid}", (Guid id, ServiceRequest request, [FromHeader(Name = "X-Admin-Id")] Guid adminId,
++            CatalogService catalog, CancellationToken ct) => RunAsync(catalog, adminId, ct, async () =>
++            {
++                await catalog.UpdateServiceAsync(id, request, adminId, ct);
++                return Results.NoContent();
++            }));
++    }
++
++    private static async Task<IResult> RunAsync(CatalogService catalog, Guid adminId, CancellationToken ct, Func<Task<IResult>> action)
++    {
++        if (!await catalog.IsAdminAsync(adminId, ct)) return Results.StatusCode(StatusCodes.Status403Forbidden);
++        try
++        {
++            return await action();
++        }
++        catch (ArgumentException exception)
++        {
++            return Results.BadRequest(new { error = exception.Message });
++        }
++        catch (KeyNotFoundException exception)
++        {
++            return Results.NotFound(new { error = exception.Message });
++        }
++        catch (PostgresException exception) when (exception.SqlState == "23505")
++        {
++            return Results.Conflict(new { error = "A biller with this code already exists." });
++        }
++    }
++}
+diff --git a/src/PayLink.Api/Billers/CatalogService.cs b/src/PayLink.Api/Billers/CatalogService.cs
+new file mode 100644
+index 0000000..7ccd329
+--- /dev/null
++++ b/src/PayLink.Api/Billers/CatalogService.cs
+@@ -0,0 +1,201 @@
++using Npgsql;
++
++namespace PayLink.Api.Billers;
++
++public sealed record FieldDto(string Name, string Label, bool Required);
++public sealed record ServiceDto(Guid Id, string Name, string Category, decimal MinAmount, decimal MaxAmount, string Status, IReadOnlyList<FieldDto> Fields);
++public sealed record BillerDto(Guid Id, string Code, string Name, string Status, IReadOnlyList<ServiceDto> Services);
++
++public sealed record CreateBillerRequest(string Code, string Name, string AdapterKey);
++public sealed record UpdateBillerRequest(string Name, string Status);
++public sealed record ServiceRequest(string Name, string Category, decimal MinAmount, decimal MaxAmount, string Status, List<FieldDto> Fields);
++
++/// <summary>Biller catalog: list (FR-7) and admin changes (FR-6). Every change is audited.</summary>
++public sealed class CatalogService(NpgsqlDataSource dataSource)
++{
++    public async Task<bool> IsAdminAsync(Guid userId, CancellationToken ct)
++    {
++        await using var connection = await dataSource.OpenConnectionAsync(ct);
++        await using var command = new NpgsqlCommand(
++            "SELECT EXISTS (SELECT 1 FROM users WHERE id = @id AND role = 'ADMIN');", connection);
++        command.Parameters.AddWithValue("id", userId);
++        return (bool)(await command.ExecuteScalarAsync(ct))!;
++    }
++
++    public async Task<IReadOnlyList<BillerDto>> ListActiveAsync(CancellationToken ct)
++    {
++        await using var connection = await dataSource.OpenConnectionAsync(ct);
++        await using var command = new NpgsqlCommand("""
++            SELECT b.id, b.code, b.name, b.status, s.id, s.name, s.category, s.min_amount, s.max_amount, s.status,
++                   f.name, f.label, f.required
++            FROM billers b
++            LEFT JOIN biller_services s ON s.biller_id = b.id AND s.status = 'ACTIVE'
++            LEFT JOIN service_fields f ON f.service_id = s.id
++            WHERE b.status = 'ACTIVE'
++            ORDER BY b.code, s.name, s.id, f.name;
++            """, connection);
++        var rows = new List<(Guid Id, string Code, string Name, string Status, Guid? ServiceId, ServiceDto? Service, FieldDto? Field)>();
++        await using var reader = await command.ExecuteReaderAsync(ct);
++        while (await reader.ReadAsync(ct))
++        {
++            var service = reader.IsDBNull(4) ? null : new ServiceDto(reader.GetGuid(4), reader.GetString(5),
++                reader.GetString(6), reader.GetDecimal(7), reader.GetDecimal(8), reader.GetString(9), []);
++            var field = reader.IsDBNull(10) ? null : new FieldDto(reader.GetString(10), reader.GetString(11), reader.GetBoolean(12));
++            rows.Add((reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), service?.Id, service, field));
++        }
++
++        return rows.GroupBy(r => r.Id).Select(b => new BillerDto(b.Key, b.First().Code, b.First().Name, b.First().Status,
++            b.Where(r => r.Service is not null).GroupBy(r => r.ServiceId)
++                .Select(s => s.First().Service! with { Fields = s.Where(r => r.Field is not null).Select(r => r.Field!).ToList() })
++                .ToList())).ToList();
++    }
++
++    public async Task<Guid> CreateBillerAsync(CreateBillerRequest request, Guid adminId, CancellationToken ct)
++    {
++        Require(request.Code, "Code", 32);
++        Require(request.Name, "Name", 160);
++        Require(request.AdapterKey, "AdapterKey", 64);
++        var id = Guid.NewGuid();
++        await ChangeAsync(adminId, "BILLER_CREATED", "Biller", id, ct, async (connection, transaction) =>
++        {
++            await using var command = new NpgsqlCommand(
++                "INSERT INTO billers (id, code, name, adapter_key) VALUES (@id, @code, @name, @adapter);", connection, transaction);
++            command.Parameters.AddWithValue("id", id);
++            command.Parameters.AddWithValue("code", request.Code.Trim().ToUpperInvariant());
++            command.Parameters.AddWithValue("name", request.Name.Trim());
++            command.Parameters.AddWithValue("adapter", request.AdapterKey.Trim());
++            await command.ExecuteNonQueryAsync(ct);
++        });
++        return id;
++    }
++
++    public async Task UpdateBillerAsync(Guid id, UpdateBillerRequest request, Guid adminId, CancellationToken ct)
++    {
++        Require(request.Name, "Name", 160);
++        RequireStatus(request.Status);
++        await ChangeAsync(adminId, "BILLER_UPDATED", "Biller", id, ct, async (connection, transaction) =>
++        {
++            await using var command = new NpgsqlCommand(
++                "UPDATE billers SET name = @name, status = @status WHERE id = @id;", connection, transaction);
++            command.Parameters.AddWithValue("id", id);
++            command.Parameters.AddWithValue("name", request.Name.Trim());
++            command.Parameters.AddWithValue("status", request.Status);
++            if (await command.ExecuteNonQueryAsync(ct) == 0) throw new KeyNotFoundException("Biller was not found.");
++        });
++    }
++
++    public async Task<Guid> CreateServiceAsync(Guid billerId, ServiceRequest request, Guid adminId, CancellationToken ct)
++    {
++        Validate(request);
++        var id = Guid.NewGuid();
++        await ChangeAsync(adminId, "SERVICE_CREATED", "BillerService", id, ct, async (connection, transaction) =>
++        {
++            await using var command = new NpgsqlCommand("""
++                INSERT INTO biller_services (id, biller_id, name, category, min_amount, max_amount, status)
++                SELECT @id, id, @name, @category, @min, @max, @status FROM billers WHERE id = @biller;
++                """, connection, transaction);
++            Bind(command, id, request);
++            command.Parameters.AddWithValue("biller", billerId);
++            command.Parameters.AddWithValue("category", request.Category);
++            if (await command.ExecuteNonQueryAsync(ct) == 0) throw new KeyNotFoundException("Biller was not found.");
++            await SaveFieldsAsync(connection, transaction, id, request.Fields, ct);
++        });
++        return id;
++    }
++
++    /// <summary>The category cannot change, because it decides the fee rule.</summary>
++    public async Task UpdateServiceAsync(Guid id, ServiceRequest request, Guid adminId, CancellationToken ct)
++    {
++        Validate(request);
++        await ChangeAsync(adminId, "SERVICE_UPDATED", "BillerService", id, ct, async (connection, transaction) =>
++        {
++            await using var command = new NpgsqlCommand("""
++                UPDATE biller_services SET name = @name, min_amount = @min, max_amount = @max, status = @status
++                WHERE id = @id;
++                """, connection, transaction);
++            Bind(command, id, request);
++            if (await command.ExecuteNonQueryAsync(ct) == 0) throw new KeyNotFoundException("Service was not found.");
++            await SaveFieldsAsync(connection, transaction, id, request.Fields, ct);
++        });
++    }
++
++    private async Task ChangeAsync(Guid adminId, string action, string entityType, Guid entityId, CancellationToken ct,
++        Func<NpgsqlConnection, NpgsqlTransaction, Task> change)
++    {
++        await using var connection = await dataSource.OpenConnectionAsync(ct);
++        await using var transaction = await connection.BeginTransactionAsync(ct);
++        await change(connection, transaction);
++        await using var audit = new NpgsqlCommand("""
++            INSERT INTO audit_logs (id, who, why, action, entity_type, entity_id)
++            VALUES (@id, @who, 'admin request', @action, @type, @entity);
++            """, connection, transaction);
++        audit.Parameters.AddWithValue("id", Guid.NewGuid());
++        audit.Parameters.AddWithValue("who", adminId.ToString());
++        audit.Parameters.AddWithValue("action", action);
++        audit.Parameters.AddWithValue("type", entityType);
++        audit.Parameters.AddWithValue("entity", entityId);
++        await audit.ExecuteNonQueryAsync(ct);
++        await transaction.CommitAsync(ct);
++    }
++
++    private static void Bind(NpgsqlCommand command, Guid id, ServiceRequest request)
++    {
++        command.Parameters.AddWithValue("id", id);
++        command.Parameters.AddWithValue("name", request.Name.Trim());
++        command.Parameters.AddWithValue("min", request.MinAmount);
++        command.Parameters.AddWithValue("max", request.MaxAmount);
++        command.Parameters.AddWithValue("status", request.Status);
++    }
++
++    private static async Task SaveFieldsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
++        Guid serviceId, List<FieldDto> fields, CancellationToken ct)
++    {
++        await using (var delete = new NpgsqlCommand("DELETE FROM service_fields WHERE service_id = @id;", connection, transaction))
++        {
++            delete.Parameters.AddWithValue("id", serviceId);
++            await delete.ExecuteNonQueryAsync(ct);
++        }
++
++        foreach (var field in fields)
++        {
++            await using var insert = new NpgsqlCommand(
++                "INSERT INTO service_fields (service_id, name, label, required) VALUES (@id, @name, @label, @required);",
++                connection, transaction);
++            insert.Parameters.AddWithValue("id", serviceId);
++            insert.Parameters.AddWithValue("name", field.Name);
++            insert.Parameters.AddWithValue("label", field.Label);
++            insert.Parameters.AddWithValue("required", field.Required);
++            await insert.ExecuteNonQueryAsync(ct);
++        }
++    }
++
++    private static void Require(string? value, string name, int max)
++    {
++        if (string.IsNullOrWhiteSpace(value) || value.Length > max)
++            throw new ArgumentException($"{name} is required, at most {max} characters.");
++    }
++
++    private static void RequireStatus(string? status)
++    {
++        if (status is not ("ACTIVE" or "DISABLED")) throw new ArgumentException("Status must be ACTIVE or DISABLED.");
++    }
++
++    private static void Validate(ServiceRequest request)
++    {
++        Require(request.Name, "Name", 160);
++        RequireStatus(request.Status);
++        if (request.Category is not ("ELECTRICITY" or "WATER" or "MOBILE" or "INTERNET"))
++            throw new ArgumentException("Category must be ELECTRICITY, WATER, MOBILE or INTERNET.");
++        if (request.MinAmount <= 0 || request.MaxAmount < request.MinAmount || request.MaxAmount > 1_000_000_000m)
++            throw new ArgumentException("Amounts must satisfy 0 < minAmount <= maxAmount <= 1,000,000,000.");
++        if (request.Fields is null) throw new ArgumentException("Fields is required (it may be empty).");
++        foreach (var field in request.Fields)
++        {
++            Require(field.Name, "Field name", 64);
++            Require(field.Label, "Field label", 160);
++        }
++
++        if (request.Fields.Select(f => f.Name).Distinct().Count() != request.Fields.Count)
++            throw new ArgumentException("Field names must be unique.");
++    }
++}
+diff --git a/src/PayLink.Api/Program.cs b/src/PayLink.Api/Program.cs
+index 01b573f..1aa774d 100644
+--- a/src/PayLink.Api/Program.cs
++++ b/src/PayLink.Api/Program.cs
+@@ -1,4 +1,5 @@
+ using Npgsql;
++using PayLink.Api.Billers;
+ using PayLink.Api.Fees;
+ using PayLink.Api.Fraud;
+ using PayLink.Api.Payments;
+@@ -14,6 +15,7 @@ builder.Services.AddScoped<WalletService>();
+ builder.Services.AddSingleton<WalletLedger>();
+ builder.Services.AddSingleton(TimeProvider.System);
+ builder.Services.AddScoped<PaymentService>();
++builder.Services.AddScoped<CatalogService>();
+ 
+ // Fail at startup, not on the first payment, if the business rules are missing.
+ builder.Services.AddOptions<FeeOptions>().BindConfiguration("Fees")
+@@ -99,6 +101,7 @@ wallets.MapGet("/{walletId:guid}/ledger", async (Guid walletId, WalletService se
+     return result is null ? Results.NotFound(new { error = "Wallet was not found." }) : Results.Ok(result);
+ });
+ 
++app.MapCatalogEndpoints();
+ app.MapPaymentEndpoints();
+ 
+ app.Run();
+diff --git a/tests/PayLink.Api.Tests/CatalogTests.cs b/tests/PayLink.Api.Tests/CatalogTests.cs
+new file mode 100644
+index 0000000..5a5a344
+--- /dev/null
++++ b/tests/PayLink.Api.Tests/CatalogTests.cs
+@@ -0,0 +1,36 @@
++using Npgsql;
++using PayLink.Api.Billers;
++
++namespace PayLink.Api.Tests;
++
++public class CatalogTests
++{
++    private static readonly Guid Admin = new("30000000-0000-0000-0000-000000000001");
++
++    [PostgresFact]
++    public async Task NewBiller_IsListedWithItsFields_AndHiddenOnceDisabled()
++    {
++        var catalog = new CatalogService(NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("PAYLINK_TEST_DB")!));
++        var code = $"T{Guid.NewGuid():N}"[..20].ToUpperInvariant();
++
++        var billerId = await catalog.CreateBillerAsync(new(code, "Test Net", "testnet"), Admin, default);
++        await catalog.CreateServiceAsync(billerId,
++            new("Internet bill", "INTERNET", 5m, 500m, "ACTIVE", [new("lineNumber", "Line number", true)]), Admin, default);
++
++        var listed = (await catalog.ListActiveAsync(default)).Single(b => b.Id == billerId);
++        Assert.Equal("lineNumber", listed.Services.Single().Fields.Single().Name);
++
++        await catalog.UpdateBillerAsync(billerId, new("Test Net", "DISABLED"), Admin, default);
++
++        Assert.False((await catalog.ListActiveAsync(default)).Any(b => b.Id == billerId));
++    }
++
++    [PostgresFact]
++    public async Task InvalidAmountRange_IsRefused()
++    {
++        var catalog = new CatalogService(NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("PAYLINK_TEST_DB")!));
++
++        await Assert.ThrowsAsync<ArgumentException>(() => catalog.CreateServiceAsync(Guid.NewGuid(),
++            new("x", "WATER", 10m, 5m, "ACTIVE", []), Admin, default));
++    }
++}
+-- 
+2.43.0
+

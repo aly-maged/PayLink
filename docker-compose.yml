@@ -47,11 +47,31 @@ services:
     environment:
       ASPNETCORE_URLS: http://+:8080
       ConnectionStrings__PayLink: "Host=postgres;Port=5432;Database=paylink;Username=paylink_user;Password=${POSTGRES_PASSWORD:-change-me-local-only}"
+      Billers__ElectroCo__BaseUrl: http://mock-billers:8080/electroco/
+      Billers__AquaCo__BaseUrl: http://mock-billers:8080/aquaco/
+      Billers__TopUpNet__BaseUrl: http://mock-billers:8080/topupnet/
+      Billers__TopUpNet__CallbackToken: ${TOPUPNET_CALLBACK_TOKEN:-local-callback-token}
+      Notifications__BaseUrl: http://mock-billers:8080/notifications/
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      mock-billers:
+        condition: service_started
+
+  # Mock ElectroCo, AquaCo and TopUpNet. A number ending in 000 is refused; ending in 999 answers after 12 s.
+  mock-billers:
+    build:
+      context: .
+      dockerfile: mocks/PayLink.MockBillers/Dockerfile
+    container_name: paylink-mock-billers
+    restart: unless-stopped
+    ports:
+      - "5200:8080"
+    environment:
+      CallbackUrl: http://api:8080/api/callbacks/topupnet
+      CallbackToken: ${TOPUPNET_CALLBACK_TOKEN:-local-callback-token}
 
 volumes:
   postgres_data:

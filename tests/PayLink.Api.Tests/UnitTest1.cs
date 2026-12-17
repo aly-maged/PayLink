@@ -1,4 +1,6 @@
-﻿using Microsoft.AspNetCore.Mvc.Testing;
+﻿
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Hosting;
 
 namespace PayLink.Api.Tests;
 
@@ -8,19 +10,19 @@ public class ApiTests : IClassFixture<WebApplicationFactory<Program>>
 
     public ApiTests(WebApplicationFactory<Program> factory)
     {
-        _factory = factory;
+        _factory = factory.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("Workers:Enabled", "false");
+        });
     }
 
     [Fact]
     public async Task Api_ShouldRespondSuccessfully()
     {
-        // Arrange
         var client = _factory.CreateClient();
 
-        // Act
         var response = await client.GetAsync("/");
 
-        // Assert
         Assert.True(response.IsSuccessStatusCode);
     }
 }

@@ -1,0 +1,62 @@
+From 606a975493c972de26aacd89437ef64204cf574f Mon Sep 17 00:00:00 2001
+From: "PayLink Team (AI-assisted)" <team@paylink.local>
+Date: Mon, 14 Dec 2026 00:23:07 +0000
+Subject: [PATCH 05/12] test(fees): half-up rounding per decision D-13 (red)
+
+AI: Claude
+---
+ src/PayLink.Api/Fees/FeeCalculator.cs | 24 ++++++++++++++++++++++--
+ tests/PayLink.Api.Tests/FeeTests.cs   |  2 +-
+ 2 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/src/PayLink.Api/Fees/FeeCalculator.cs b/src/PayLink.Api/Fees/FeeCalculator.cs
+index 02f0ab1..18b5b7e 100644
+--- a/src/PayLink.Api/Fees/FeeCalculator.cs
++++ b/src/PayLink.Api/Fees/FeeCalculator.cs
+@@ -1,8 +1,28 @@
++using PayLink.Api.Wallets;
++
+ namespace PayLink.Api.Fees;
+ 
+ public sealed class FeeCalculator(FeeOptions options)
+ {
+-    public decimal Fee(string billerCode, string category, decimal amount, DateOnly day) => throw new NotImplementedException();
++    public decimal Fee(string billerCode, string category, decimal amount, DateOnly day)
++    {
++        var promotion = options.Promotion;
++        if (promotion is not null && promotion.BillerCode == billerCode && day >= promotion.Start && day <= promotion.End)
++            return 0m;
++
++        var rule = options.Categories[category];
++        switch (rule.Type)
++        {
++            case "Fixed":
++                return rule.Amount;
++            case "Percentage":
++                return Math.Max(MoneyAmount.RoundToCurrency(amount * rule.Rate), rule.Minimum);
++            case "Tiered":
++                return amount <= rule.Threshold ? rule.LowFee : rule.HighFee;
++            default:
++                throw new InvalidOperationException($"Unknown fee rule type '{rule.Type}'.");
++        }
++    }
+ 
+-    public decimal Commission(decimal fee) => throw new NotImplementedException();
++    public decimal Commission(decimal fee) => MoneyAmount.RoundToCurrency(fee * options.CommissionRate);
+ }
+diff --git a/tests/PayLink.Api.Tests/FeeTests.cs b/tests/PayLink.Api.Tests/FeeTests.cs
+index b06ae9b..0698b13 100644
+--- a/tests/PayLink.Api.Tests/FeeTests.cs
++++ b/tests/PayLink.Api.Tests/FeeTests.cs
+@@ -24,7 +24,7 @@ public class FeeTests
+     [InlineData("WATER", "80", "2.50")]
+     [InlineData("MOBILE", "100", "1.50")]
+     [InlineData("MOBILE", "10", "1.00")]
+-    [InlineData("MOBILE", "101", "1.52")]
++    [InlineData("MOBILE", "103", "1.55")] // 1.545 rounds half-up (D-13)
+     [InlineData("INTERNET", "200", "2.00")]
+     [InlineData("INTERNET", "200.01", "4.00")]
+     public void Fee_FollowsTheCategoryRule(string category, string amount, string expected)
+-- 
+2.43.0
+

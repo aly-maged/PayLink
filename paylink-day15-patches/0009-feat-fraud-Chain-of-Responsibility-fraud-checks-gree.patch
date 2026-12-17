@@ -1,0 +1,105 @@
+From 26ffcd93adf11f432cf80dd80294212eb41edeab Mon Sep 17 00:00:00 2001
+From: "PayLink Team (AI-assisted)" <team@paylink.local>
+Date: Mon, 14 Dec 2026 00:23:16 +0000
+Subject: [PATCH 09/12] feat(fraud): Chain of Responsibility fraud checks
+ (green)
+
+AI: Claude
+---
+ src/PayLink.Api/Fraud/FraudChecks.cs | 73 ++++++++++++++++++++++++++--
+ 1 file changed, 70 insertions(+), 3 deletions(-)
+
+diff --git a/src/PayLink.Api/Fraud/FraudChecks.cs b/src/PayLink.Api/Fraud/FraudChecks.cs
+index 24bc7bb..983258d 100644
+--- a/src/PayLink.Api/Fraud/FraudChecks.cs
++++ b/src/PayLink.Api/Fraud/FraudChecks.cs
+@@ -1,3 +1,5 @@
++using System.Globalization;
++
+ namespace PayLink.Api.Fraud;
+ 
+ /// <summary>Bound from the "Limits" configuration section (brief section 2.6).</summary>
+@@ -18,12 +20,77 @@ public sealed record FraudContext(
+ 
+ public sealed record FraudResult(bool Allowed, string? Reason = null, DateTimeOffset? BlockUntil = null);
+ 
++/// <summary>Chain of Responsibility: each rule rejects the payment or passes it on.</summary>
++public abstract class FraudCheck
++{
++    private FraudCheck? _next;
++
++    public FraudCheck Then(FraudCheck next)
++    {
++        _next = next;
++        return next;
++    }
++
++    public FraudResult Check(FraudContext context) =>
++        Reject(context) ?? _next?.Check(context) ?? new FraudResult(true);
++
++    protected abstract FraudResult? Reject(FraudContext context);
++
++    protected static string Money(decimal amount) => amount.ToString("#,0.##", CultureInfo.InvariantCulture);
++}
++
+ public static class FraudChain
+ {
+-    public static FraudCheck Build(LimitOptions limits) => throw new NotImplementedException();
++    public static FraudCheck Build(LimitOptions limits)
++    {
++        // Order matters: an already blocked account must not have its block extended.
++        var first = new BlockedAccountCheck();
++        first.Then(new SinglePaymentCheck(limits))
++            .Then(new VelocityCheck(limits))
++            .Then(new DailyLimitCheck(limits));
++        return first;
++    }
+ }
+ 
+-public abstract class FraudCheck
++public sealed class BlockedAccountCheck : FraudCheck
++{
++    protected override FraudResult? Reject(FraudContext context) =>
++        context.BlockedUntil > context.Now || context.VelocityBlockedUntil > context.Now
++            ? new FraudResult(false, "account blocked")
++            : null;
++}
++
++public sealed class SinglePaymentCheck(LimitOptions limits) : FraudCheck
++{
++    protected override FraudResult? Reject(FraudContext context)
++    {
++        // Both the global range and the service's catalog range must hold (D-03).
++        var min = Math.Max(limits.SingleMin, context.ServiceMin);
++        var max = Math.Min(limits.SingleMax, context.ServiceMax);
++        if (context.Amount < min)
++            return new FraudResult(false, $"below minimum single payment of {Money(min)} EGP");
++        if (context.Amount > max)
++            return new FraudResult(false, $"above maximum single payment of {Money(max)} EGP");
++        return null;
++    }
++}
++
++public sealed class VelocityCheck(LimitOptions limits) : FraudCheck
++{
++    protected override FraudResult? Reject(FraudContext context) =>
++        context.RecentAttempts >= limits.VelocityMaxPayments
++            ? new FraudResult(false, "too many payments, account blocked",
++                context.Now.AddMinutes(limits.VelocityBlockMinutes))
++            : null;
++}
++
++public sealed class DailyLimitCheck(LimitOptions limits) : FraudCheck
+ {
+-    public FraudResult Check(FraudContext context) => throw new NotImplementedException();
++    protected override FraudResult? Reject(FraudContext context)
++    {
++        var limit = context.Verified ? limits.DailyVerified : limits.DailyBasic;
++        return context.PaidToday + context.Amount > limit
++            ? new FraudResult(false, $"daily limit of {Money(limit)} EGP exceeded")
++            : null;
++    }
+ }
+-- 
+2.43.0
+

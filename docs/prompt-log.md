@@ -378,3 +378,17 @@ The official prompt-log condition asks for two cases in which an AI's first answ
 - Changed pre-emptively: a collection-expression argument to `Assert.Equal` can be ambiguous between overloads; replaced with an explicit array.
 
 **Verification status (initial):** In the AI sandbox NuGet was unreachable, so `dotnet test` with the real xunit and Npgsql packages was NOT run. Domain tests (117) ran against a minimal xunit shim; the API compiled against an Npgsql signature stub; the catalog SQL was run by hand in psql. The team must run `dotnet test` with `PAYLINK_TEST_DB` set and confirm CI is green before merging.
+
+
+## Phase 2 — 17 December 2026: payment flow (Claude)
+
+### Entry: emergency plan and Phase One
+**Prompt summary:** Inspect the repository against the brief, write an emergency completion plan, then implement and verify the first phase without stopping for permission; keep scope tight and claim nothing untested.
+
+**AI output:** `docs/EMERGENCY_COMPLETION_PLAN.md`; inquiry, payment, callback and support endpoints; fee strategies; fraud rule chain; three biller adapters and mock billers; migration 003; unit and API tests written before the implementation.
+
+**Found and fixed by the AI during its own review:** the duplicate-request re-check took a second pooled connection while holding the wallet lock (pool starvation risk under load). It now uses the same connection.
+
+**Team verdict:** _to be filled in after review (accepted / fixed / rejected, with reason)._
+
+**Verification:** see `docs/testing/PHASE_ONE_VERIFICATION.md`.

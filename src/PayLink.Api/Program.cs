@@ -1,5 +1,9 @@
 using Npgsql;
+using PayLink.Api;
+using PayLink.Api.Billers;
 using PayLink.Api.Catalog;
+using PayLink.Api.Notifications;
+using PayLink.Api.Payments;
 using PayLink.Api.Security;
 using PayLink.Api.Wallets;
 
@@ -12,6 +16,19 @@ builder.Services.AddSingleton(NpgsqlDataSource.Create(connectionString));
 builder.Services.AddScoped<WalletService>();
 builder.Services.AddScoped<ActorService>();
 builder.Services.AddScoped<CatalogService>();
+builder.Services.AddScoped<PaymentService>();
+builder.Services.AddBillers();
+builder.Services.AddHttpClient<INotificationSender, HttpNotificationSender>((provider, client) =>
+{
+    var configuration = provider.GetRequiredService<IConfiguration>();
+    client.BaseAddress = new Uri(configuration["Notifications:BaseUrl"] ?? "http://localhost:5200/notifications/");
+    client.Timeout = TimeSpan.FromSeconds(configuration.GetValue("Notifications:TimeoutSeconds", 5));
+});
+builder.Services.AddScoped<NotificationDispatcher>();
+builder.Services.AddScoped<PaymentRecovery>();
+builder.Services.AddHostedService<RecoveryWorker>();
+builder.Services.AddHostedService<NotificationWorker>();
+builder.Services.AddOpenApi();
 
 var app = builder.Build();
 
@@ -73,6 +90,8 @@ wallets.MapGet("/{walletId:guid}/ledger", async (Guid walletId, WalletService se
 });
 
 app.MapCatalogEndpoints();
+app.MapPaymentEndpoints();
+app.MapOpenApi();
 
 app.Run();
 
