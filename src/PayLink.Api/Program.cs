@@ -2,8 +2,10 @@ using Npgsql;
 using PayLink.Api;
 using PayLink.Api.Billers;
 using PayLink.Api.Catalog;
+using PayLink.Api.Messaging;
 using PayLink.Api.Notifications;
 using PayLink.Api.Payments;
+using PayLink.Api.Reconciliation;
 using PayLink.Api.Security;
 using PayLink.Api.Wallets;
 
@@ -28,6 +30,9 @@ builder.Services.AddScoped<NotificationDispatcher>();
 builder.Services.AddScoped<PaymentRecovery>();
 builder.Services.AddHostedService<RecoveryWorker>();
 builder.Services.AddHostedService<NotificationWorker>();
+builder.Services.AddScoped<PaymentEventHandler>();
+builder.Services.AddScoped<ReconciliationService>();
+builder.Services.AddReconciliationAndMessagingWorkers();
 builder.Services.AddOpenApi();
 
 var app = builder.Build();
@@ -91,6 +96,7 @@ wallets.MapGet("/{walletId:guid}/ledger", async (Guid walletId, WalletService se
 
 app.MapCatalogEndpoints();
 app.MapPaymentEndpoints();
+app.MapReconciliationEndpoints();
 app.MapOpenApi();
 
 app.Run();

@@ -23,7 +23,7 @@ public class PaymentApiTests : IClassFixture<WebApplicationFactory<Program>>
     // One mock biller server for the whole class. It answers "slow" requests after 3 s; the API timeout is 1 s.
     private static readonly Lazy<string> Mocks = new(() =>
     {
-        var app = MockBillerHost.Build(["--urls=http://127.0.0.1:0", "--SlowSeconds=3", "--Logging:LogLevel:Default=Error"]);
+        var app = MockBillerHost.Build(["--urls=http://127.0.0.1:0", "--SlowSeconds=3", "--Logging:LogLevel:Default=Error", $"--ElectroCo:SigningSecret={TestApp.ElectroCoSecret}"]);
         app.StartAsync().GetAwaiter().GetResult();
         return app.Urls.First();
     });
@@ -36,6 +36,7 @@ public class PaymentApiTests : IClassFixture<WebApplicationFactory<Program>>
             builder.UseSetting("Workers:Enabled", "false");
             builder.UseSetting("ConnectionStrings:PayLink", RequiresDatabaseFactAttribute.ConnectionString ?? "");
             builder.UseSetting("Billers:ElectroCo:BaseUrl", Mocks.Value + "/electroco/");
+            builder.UseSetting("Billers:ElectroCo:SigningSecret", TestApp.ElectroCoSecret);
             builder.UseSetting("Billers:AquaCo:BaseUrl", Mocks.Value + "/aquaco/");
             builder.UseSetting("Billers:TopUpNet:BaseUrl", Mocks.Value + "/topupnet/");
             builder.UseSetting("Billers:TopUpNet:CallbackToken", CallbackToken);

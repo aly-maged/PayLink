@@ -36,6 +36,27 @@ services:
       postgres:
         condition: service_healthy
 
+  rabbitmq:
+    image: rabbitmq:4.1-management
+    container_name: paylink-rabbitmq
+    # A fixed host name: RabbitMQ stores its data under the node name, so it survives a new container.
+    hostname: rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: paylink
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-change-me-local-only}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
   api:
     build:
       context: .
@@ -48,10 +69,15 @@ services:
       ASPNETCORE_URLS: http://+:8080
       ConnectionStrings__PayLink: "Host=postgres;Port=5432;Database=paylink;Username=paylink_user;Password=${POSTGRES_PASSWORD:-change-me-local-only}"
       Billers__ElectroCo__BaseUrl: http://mock-billers:8080/electroco/
+      # ElectroCo API v2 requests are signed with this shared secret (must equal the mock's ElectroCo__SigningSecret).
+      Billers__ElectroCo__SigningSecret: ${ELECTROCO_SIGNING_SECRET:-change-me-local-only}
       Billers__AquaCo__BaseUrl: http://mock-billers:8080/aquaco/
       Billers__TopUpNet__BaseUrl: http://mock-billers:8080/topupnet/
       Billers__TopUpNet__CallbackToken: ${TOPUPNET_CALLBACK_TOKEN:-local-callback-token}
       Notifications__BaseUrl: http://mock-billers:8080/notifications/
+      RabbitMq__Host: rabbitmq
+      RabbitMq__Username: paylink
+      RabbitMq__Password: ${RABBITMQ_PASSWORD:-change-me-local-only}
     depends_on:
       postgres:
         condition: service_healthy
@@ -59,8 +85,10 @@ services:
         condition: service_completed_successfully
       mock-billers:
         condition: service_started
+      rabbitmq:
+        condition: service_healthy
 
-  # Mock ElectroCo, AquaCo and TopUpNet. A number ending in 000 is refused; ending in 999 answers after 12 s.
+  # Mock ElectroCo (API v2), AquaCo and TopUpNet. A number ending in 000 is refused; ending in 999 answers after 12 s.
   mock-billers:
     build:
       context: .
@@ -71,7 +99,10 @@ services:
       - "5200:8080"
     environment:
       CallbackUrl: http://api:8080/api/callbacks/topupnet
+      # Mock ElectroCo v2 verifies request signatures with this secret.
+      ElectroCo__SigningSecret: ${ELECTROCO_SIGNING_SECRET:-change-me-local-only}
       CallbackToken: ${TOPUPNET_CALLBACK_TOKEN:-local-callback-token}
 
 volumes:
   postgres_data:
+  rabbitmq_data:

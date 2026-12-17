@@ -13,6 +13,7 @@ using PayLink.MockBillers;
 namespace PayLink.Api.Tests.Payments;
 
 /// <summary>Hard cases 3 and 5, FR-13 re-queries and crash recovery. Workers are off; each pass is run by hand.</summary>
+[Collection("NotificationDispatch")]
 public class ReliabilityTests : IClassFixture<WebApplicationFactory<Program>>
 {
     private const string Electricity = "00000000-0000-0000-0002-000000000001";
@@ -30,7 +31,7 @@ public class ReliabilityTests : IClassFixture<WebApplicationFactory<Program>>
 
     public ReliabilityTests(WebApplicationFactory<Program> factory)
     {
-        var mocks = MockBillerHost.Build(["--urls=http://127.0.0.1:0", "--SlowSeconds=3", "--Logging:LogLevel:Default=Error"]);
+        var mocks = MockBillerHost.Build(["--urls=http://127.0.0.1:0", "--SlowSeconds=3", "--Logging:LogLevel:Default=Error", $"--ElectroCo:SigningSecret={TestApp.ElectroCoSecret}"]);
         mocks.StartAsync().GetAwaiter().GetResult();
         var url = mocks.Urls.First();
 
@@ -39,6 +40,7 @@ public class ReliabilityTests : IClassFixture<WebApplicationFactory<Program>>
             builder.UseSetting("ConnectionStrings:PayLink", RequiresDatabaseFactAttribute.ConnectionString ?? "");
             builder.UseSetting("Workers:Enabled", "false");
             builder.UseSetting("Billers:ElectroCo:BaseUrl", url + "/electroco/");
+            builder.UseSetting("Billers:ElectroCo:SigningSecret", TestApp.ElectroCoSecret);
             builder.UseSetting("Billers:TimeoutSeconds", "1");
             builder.UseSetting("Notifications:RetryDelaySeconds", "0");
 

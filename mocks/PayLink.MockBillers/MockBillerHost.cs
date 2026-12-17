@@ -5,7 +5,7 @@ using System.Xml.Linq;
 namespace PayLink.MockBillers;
 
 /// <summary>
-/// Mock ElectroCo, AquaCo and TopUpNet in one program, each under its own path.
+/// Mock ElectroCo (API v2), AquaCo and TopUpNet in one program, each under its own path.
 /// Failing on purpose: a number ending in 000 is refused, one ending in 999 answers after SlowSeconds.
 /// </summary>
 public static class MockBillerHost
@@ -36,7 +36,6 @@ public static class MockBillerHost
         app.MapPost("/notifications/{channel}/up", (string channel) => { down.TryRemove(channel, out _); return Results.Ok(); });
         app.MapGet("/notifications/sent", () => sent.ToArray());
 
-        app.MapGet("/electroco/payments/{reference}", (string reference) => Results.Ok(new { status = Known(reference), reason = "meter is closed" }));
         app.MapPost("/aquaco/status", async (HttpRequest request) =>
         {
             var reference = (await ReadXmlAsync(request)).Element("TxnRef")!.Value;
@@ -44,15 +43,8 @@ public static class MockBillerHost
         });
         app.MapGet("/topupnet/topups/{reference}", (string reference) => Results.Ok(new { status = Known(reference) }));
 
-        app.MapPost("/electroco/inquiry", (ElectroInquiry r) => Results.Ok(new { amountDue = 350.00m }));
-        app.MapPost("/electroco/payments", async (ElectroPayment r) =>
-        {
-            decided[r.Reference] = r.MeterNumber.EndsWith("000") ? "refused" : "paid";
-            await DelayIfSlow(r.MeterNumber);
-            return r.MeterNumber.EndsWith("000")
-                ? Results.Ok(new { status = "refused", reason = "meter is closed" })
-                : Results.Ok(new { status = "paid", reason = "" });
-        });
+        // ElectroCo v2 (signed requests, piasters): see ElectroCoV2Mock.cs.
+        ElectroCoV2Mock.Map(app, decided, DelayIfSlow);
 
         app.MapPost("/aquaco/inquiry", async (HttpRequest request) =>
         {
@@ -108,6 +100,4 @@ public static class MockBillerHost
 }
 
 public sealed record SentMessage(string PhoneNumber, string Text);
-public sealed record ElectroInquiry(string MeterNumber);
-public sealed record ElectroPayment(string Reference, string MeterNumber, decimal Amount);
 public sealed record TopUpOrder(string Reference, string Msisdn, decimal Amount);

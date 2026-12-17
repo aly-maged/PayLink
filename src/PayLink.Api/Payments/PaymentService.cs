@@ -9,6 +9,7 @@ using PayLink.Api.Billers;
 using PayLink.Api.Catalog;
 using PayLink.Api.Fees;
 using PayLink.Api.Fraud;
+using PayLink.Api.Messaging;
 using PayLink.Api.Notifications;
 using PayLink.Api.Wallets;
 
@@ -181,7 +182,8 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
         if (payment.Status == PaymentStatus.Completed)
         {
             await WalletLedger.CaptureAsync(connection, transaction, wallet, paymentId, total, fee, source, ct);
-            await NotificationOutbox.EnqueueAsync(connection, transaction, paymentId, NotificationOutbox.Completed, ct);
+            await NotificationOutbox.EnqueueAsync(connection, transaction, paymentId, NotificationOutbox.Completed,
+                MessagingSettings.Enabled(configuration), ct);
         }
         else if (payment.Status == PaymentStatus.Failed)
         {
@@ -191,7 +193,8 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
                 VALUES (gen_random_uuid(), @id, 'FAILED_RELEASE', 'APPROVED', @amount, now())
                 """, ct, ("id", paymentId), ("amount", total));
             await MoveAsync(connection, transaction, payment, PaymentTrigger.HoldReleased, result.Message, ct);
-            await NotificationOutbox.EnqueueAsync(connection, transaction, paymentId, NotificationOutbox.Failed, ct);
+            await NotificationOutbox.EnqueueAsync(connection, transaction, paymentId, NotificationOutbox.Failed,
+                MessagingSettings.Enabled(configuration), ct);
         }
         else if (payment.Status == PaymentStatus.Unknown)
         {
@@ -253,7 +256,7 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
         return await GetAsync(paymentId, ct);
     }
 
-    private async Task<(global::PayLink.Api.Catalog.ServiceResponse, global::PayLink.Api.Catalog.BillerResponse, IBillerAdapter, Dictionary<string, string>)> ResolveAsync(
+    private async Task<(ServiceResponse, BillerResponse, IBillerAdapter, Dictionary<string, string>)> ResolveAsync(
         Guid serviceId, Dictionary<string, string>? inputs, CancellationToken ct)
     {
         var all = await catalog.ListBillersAsync(includeDisabled: true, ct);

@@ -55,3 +55,7 @@ Other reads stay allowed: for example the admin check reads `users.role` without
 - Database foreign keys may connect module-owned tables, but they do not grant another module permission to update those records.
 - Audit records must be created for every money movement with actor/system, timestamp and reason.
 - If a module is extracted, its data contract and migration strategy must be documented separately.
+
+## Amendment (17 December 2026): reconciliation and messaging tables
+
+The reconciliation tables arrived in migration `005` (`004` was taken by the velocity reset). Reconciliation reads `payments`, `payment_events` and `billers` and writes none of them. `outbox_messages` and `processed_messages` are shared infrastructure, written only through `Outbox` and `Inbox` inside the caller's transaction. See ADR-004.
