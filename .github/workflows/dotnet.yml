@@ -29,6 +29,19 @@ jobs:
           --health-timeout 5s
           --health-retries 10
 
+      rabbitmq:
+        image: rabbitmq:4.1-management
+        env:
+          RABBITMQ_DEFAULT_USER: paylink
+          RABBITMQ_DEFAULT_PASS: ci-only-password
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
+
     env:
       PGHOST: localhost
       PGPORT: "5432"
@@ -36,6 +49,9 @@ jobs:
       PGUSER: paylink_user
       PGPASSWORD: ci-only-password
       PAYLINK_TEST_DB: Host=localhost;Port=5432;Database=paylink;Username=paylink_user;Password=ci-only-password
+      PAYLINK_TEST_RABBITMQ: localhost
+      PAYLINK_TEST_RABBITMQ_USER: paylink
+      PAYLINK_TEST_RABBITMQ_PASSWORD: ci-only-password
 
     steps:
       - name: Checkout repository
