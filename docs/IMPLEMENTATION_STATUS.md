@@ -1,4 +1,6 @@
-# Implementation status: authentication pass (18 Dec 2026)
+# Implementation status: authentication pass (18 Dec 2026 — HISTORICAL SNAPSHOT)
+
+> **Note:** This file records an **earlier** pass (before FR-27 refunds, FR-24 runtime config, FR-28 daily stats, FR-25 audit log viewer, FR-17 agent payments, and ElectroCo API v2 were added). See [`docs/final-report.md`](final-report.md) and [`README.md`](../README.md) for the current implementation status.
 
 This file records what was changed in this pass and, just as important, what was and was not verified.
 It replaces no earlier document; `PHASE2_GAP_ANALYSIS.md` and `EMERGENCY_COMPLETION_PLAN.md` describe older states.

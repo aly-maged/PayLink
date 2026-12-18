@@ -392,3 +392,37 @@ The official prompt-log condition asks for two cases in which an AI's first answ
 **Team verdict:** _to be filled in after review (accepted / fixed / rejected, with reason)._
 
 **Verification:** see `docs/testing/PHASE_ONE_VERIFICATION.md`.
+
+---
+
+## Phase 2 — 18 December 2026: Final Verification and Submission Documentation Pass
+
+### Entry: verify codebase, update deliverables, and package submission
+**Tool:** Antigravity (Gemini Helium)  
+**Author / Operator:** User-directed submission session (no team member names added where not evidenced in repository)  
+**Prompt summary:** Continue from the latest completed PayLink project; update the final report (max 15 pages), document the five design patterns using genuine available evidence, review ADRs (including ADR-004 only if accepted), update the prompt log without fabricating conversations, fix the README with clear `.env` instructions, document deployment/health checks/rollback/cloud comparison, add team roles only when available, prepare an 8-minute demo script, run final consistency checks, preserve the working project and GUI, and return the submission ZIP.
+
+**Verified tool output obtained during this session (real execution, .NET 9/10 SDKs installed, Docker daemon not running):**
+- `dotnet build PayLink.slnx --configuration Release` → **Succeeded (0 Warnings, 0 Errors)**.
+- `dotnet build gui/PayLink.Gui/PayLink.Gui.csproj --configuration Release` → **Succeeded (0 Warnings, 0 Errors)**.
+- `node --check` on all 16 GUI JavaScript files → **0 errors**.
+- `dotnet test tests/PayLink.Api.Tests/PayLink.Api.Tests.csproj --configuration Release` (no PostgreSQL/RabbitMQ running) → **Passed: 250, Failed: 0, Skipped: 74 (71 DB/API + 3 RabbitMQ), Total: 324 (8 s)**.
+- `python scripts/check-coverage.py --threshold 70` (unit-test Cobertura XML) → **227 / 263 lines = 86.3% domain logic line coverage (PASS vs. 70% threshold)**.
+- Overall Cobertura (unit-test run only, excluding 74 skipped integration tests) → **26.0% line (973 / 3,741), 18.4% branch** (`PayLink.Api` 24.3%, `PayLink.MockBillers` 70.0%).
+- `dotnet format PayLink.slnx --verify-no-changes --no-restore` (first unsandboxed run) → **Failed** on whitespace formatting in `src/PayLink.Api/Fraud/FraudDataReader.cs` (lines 32–33). Code was preserved as-is; running `dotnet format PayLink.slnx` is flagged in the manual checklist.
+- SQL migration inspection (`migrations/001`–`008`) → **22 application tables** (`audit_logs`, `biller_services`, `billers`, `commissions`, `fee_promotions`, `fee_rules`, `holds`, `idempotency_records`, `ledger_entries`, `limit_settings`, `notifications`, `outbox_messages`, `payment_events`, `payments`, `processed_messages`, `reconciliation_items`, `refunds`, `settlement_files`, `settlement_records`, `users`, `verification_requests`, `wallets`) + `schema_migrations` created by `migrations/run.sh` (23 tables total).
+
+**AI corrections, rejected options, and documentation fixes applied:**
+1. **Rejected marking `ADR-004` as `Accepted`.** No explicit team approval record exists in the repository, so `ADR-004-rabbitmq-messaging.md` remains `Proposed (awaiting team acceptance)`.
+2. **Rejected fabricating "before" code for four design patterns.** Only **Strategy** has a genuine `switch` → Strategy refactoring diff (`paylink-day15-patches/0007`). State, Factory, Adapter, and Chain of Responsibility document their actual repository artifacts (red stubs in `0002`/`0008`, ElectroCo v1→v2 contract table from `docs/electroco-v2.md`, final code, and honest caveats).
+3. **Rejected inventing team member names or role assignments.** Only Abdelrahman (shared Phase 1 Claude log) and generic "Member 4" appear in `docs/prompt-log.md`; the final report omits invented names and leaves an explicit placeholder checklist item for the team.
+4. **Corrected stale documentation found against the live codebase:**
+   - `README.md` previously omitted implemented FR-17 agent payments, FR-24 admin config, FR-25 audit logs, FR-27 refunds, and FR-28 daily stats endpoints. Updated to match actual endpoint mappings (`RefundEndpoints.cs`, `AdminConfigEndpoints.cs`, `AdminReportingEndpoints.cs`, `PaymentEndpoints.cs`, `AuthEndpoints.cs`, `WalletEndpoints.cs`, `CatalogEndpoints.cs`, `ReconciliationEndpoints.cs`).
+   - `docs/IMPLEMENTATION_STATUS.md` and `gui/README.md` still stated refunds/admin config/agent payments were "not done". Annotated clearly as historical snapshots pointing to current docs.
+   - `docs/adr/ADR-003-data-ownership.md` stopped at migration `005`. Added amendment covering migrations `006`–`008` and exact table count (22 application tables + `schema_migrations`).
+   - `docs/deployment.md` expanded with complete CI/CD job table, secret matrix, health check matrix, 10 honest rollback limitations, and local vs. cloud comparison.
+5. **Rejected claiming live CI/CD pass, integration tests, load test (100 req/s), or demo video exist.** All are reported truthfully as pending manual verification / recording.
+
+**Verification artifacts produced:** `docs/final-report.md`, `docs/final-report.pdf`, `docs/design-patterns.md`, `docs/adr/README.md`, `docs/deployment.md`, `docs/demo-script.md`, updated `README.md`, updated `docs/prompt-log.md`, and updated `docs/adr/ADR-003`/`ADR-004`.
+
+**Team verdict:** _Pending team review before final university submission._

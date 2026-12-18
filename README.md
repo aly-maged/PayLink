@@ -1,138 +1,216 @@
 # PayLink
 
-Bill-payment and wallet backend (ASP.NET Core 9, PostgreSQL 17). Customers pay electricity, water, mobile and internet bills from a wallet; every money movement is a ledger entry.
+Bill-payment and digital wallet backend (**ASP.NET Core 9**, **PostgreSQL 17**, **RabbitMQ 4.1**, **Docker Compose**, and a lightweight **Web GUI**). Customers pay electricity, water, and mobile top-ups from an EGP wallet where every money movement is an append-only ledger entry.
 
-## Run it
+---
 
-Create `.env` from `.env.example` and set `PAYLINK_JWT_SECRET` (the API container refuses to start without a signing secret of at least 32 bytes):
+## Quick Start (Recommended — Docker Compose)
 
+Prerequisites: **Docker Desktop** (or Docker Engine with Compose v2), **Git**, and optionally **.NET 9 SDK** (only needed to run the Web GUI or tests locally).
+
+### 1. Create `.env` from `.env.example`
+
+**Linux / macOS / Git Bash:**
 ```bash
-git clone <repository-url> PayLink && cd PayLink
 cp .env.example .env
-# set PAYLINK_JWT_SECRET (e.g. openssl rand -base64 48) in .env
-docker compose up --build
+# Generate a JWT signing secret (at least 32 bytes) and paste it into PAYLINK_JWT_SECRET:
+openssl rand -base64 48
 ```
 
-PowerShell equivalent before `docker compose up --build`:
-
+**Windows PowerShell:**
 ```powershell
 Copy-Item .env.example .env
-# Set PAYLINK_JWT_SECRET in .env (for example 48 random bytes)
-docker compose up --build
+# Generate a 48-byte random JWT secret:
+$bytes = New-Object byte[] 48
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+[Convert]::ToBase64String($bytes)
+# Paste that output as PAYLINK_JWT_SECRET=... inside .env
 ```
 
-Compose starts RabbitMQ (management UI http://localhost:15672, user `paylink`, password `RABBITMQ_PASSWORD`), PostgreSQL, applies every file in `migrations/` once (the `migrate` service), then starts the API and the mock billers (port 5200).
+> **Important:** The API refuses to start in Docker without `PAYLINK_JWT_SECRET` (at least 32 bytes). Set `PAYLINK_ADMIN_EMAIL` and `PAYLINK_ADMIN_PASSWORD` as well if you want a bootstrap administrator created on first start (10+ characters with letters and digits; password must be changed at first login).
 
-- API: http://localhost:5100 (`GET /` should answer `PayLink API is running`, `GET /health` checks database readiness)
-- Web GUI: run `dotnet run --project gui/PayLink.Gui` to open http://localhost:5300 (proxies `/api/*` to the API)
-- Database: `localhost:5432`, database `paylink`, user `paylink_user`
-- The default database/broker passwords are local-development values in `.env.example`. Edit `.env` before `docker compose up` to change them.
-- Start over with an empty database: `docker compose down -v`
-
-## Run the API with `dotnet run` (without the api container)
-
-The API needs PostgreSQL on `localhost:5432`. If it is not running you will see `Failed to connect to 127.0.0.1:5432 ... Connection refused`. Start the database first:
-
-```powershell
-.\run-local.ps1          # Postgres + migrations in Docker, mock billers and the API with dotnet
-```
-
-or by hand: `docker compose up -d --wait postgres migrate`, then `dotnet run --project src/PayLink.Api --launch-profile http`. Do not run this together with `docker compose up` (the compose `api` container uses the same port 5100). The Development connection string is in `src/PayLink.Api/appsettings.Development.json`.
-
-## Authentication and roles
-
-Every endpoint except `GET /api/billers`, `POST /api/auth/register`, `POST /api/auth/login` and the TopUpNet callback (which has its own shared token) needs `Authorization: Bearer <token>`. The `X-Actor-Id` header used earlier no longer exists.
-
-First-time setup (the API refuses to start without a JWT secret and creates no default accounts):
+### 2. Start the stack
 
 ```bash
-cp .env.example .env
-# edit .env: set PAYLINK_JWT_SECRET (openssl rand -base64 48), PAYLINK_ADMIN_EMAIL and PAYLINK_ADMIN_PASSWORD
 docker compose up --build
 ```
 
-The bootstrap administrator is created once, only while no active administrator exists, and must change the password at first sign-in. After that the admin creates `SUPPORT`, `ADMIN` and `AGENT` accounts with `POST /api/admin/staff` (a temporary password is returned once if none is supplied). Customers register themselves with `POST /api/auth/register` and start as **Basic** (5,000 EGP/day); an admin approves an upgrade to **Verified** (30,000 EGP/day).
+Compose starts PostgreSQL (`5432`), applies `migrations/001`–`008` once via the `migrate` service, starts RabbitMQ (`5672`, management UI `15672`), starts Mock Billers (`5200`), and starts the PayLink API (`5100`).
 
-| Role | Can do |
+### 3. Verify it is healthy
+
+```bash
+curl http://localhost:5100/
+# {"message":"PayLink API is running"}
+
+curl http://localhost:5100/health
+# {"status":"healthy"}
+```
+
+### 4. Start the Web GUI (optional, separate terminal)
+
+```bash
+dotnet run --project gui/PayLink.Gui
+```
+
+Open **http://localhost:5300** (forwards `/api/*` to `http://localhost:5100`).
+
+### Reset to a clean database
+
+```bash
+docker compose down -v
+docker compose up --build
+```
+
+---
+
+## Environment Variables (`.env.example`)
+
+| Variable | Required? | Default in Compose | Purpose |
+|---|---|---|---|
+| `PAYLINK_JWT_SECRET` | **Yes** | *(none — fails if empty)* | HS256 JWT signing key (≥ 32 bytes) |
+| `POSTGRES_PASSWORD` | Local default | `change-me-local-only` | PostgreSQL `paylink_user` password (must match initial volume creation) |
+| `RABBITMQ_PASSWORD` | Local default | `change-me-local-only` | RabbitMQ `paylink` user password |
+| `ELECTROCO_SIGNING_SECRET` | Local default | `change-me-local-only` | Shared HMAC-SHA256 secret for ElectroCo v2 API and mock |
+| `TOPUPNET_CALLBACK_TOKEN` | Local default | `local-callback-token` | Shared `X-Callback-Token` for TopUpNet async callbacks |
+| `PAYLINK_ADMIN_EMAIL` | Optional | *(empty)* | Bootstrap admin email (used only while no active admin exists) |
+| `PAYLINK_ADMIN_PASSWORD` | Optional | *(empty)* | Bootstrap admin password (10+ chars, letters + digits) |
+
+Never commit `.env` or real credentials.
+
+---
+
+## Alternative: Run API & Mock Billers with `dotnet run`
+
+Do **not** run this at the same time as the Compose `api` container (both use port `5100`).
+
+**PowerShell one-command helper:**
+```powershell
+.\run-local.ps1
+```
+This starts PostgreSQL + RabbitMQ + migrations in Docker, then launches Mock Billers (`5200`), GUI (`5300`), and API (`5100`) using `dotnet run`. In Development mode, `src/PayLink.Api/appsettings.Development.json` provides the local DB connection string, `ElectroCo:SigningSecret`, and `TopUpNet:CallbackToken`, and `TokenService` creates a temporary per-process JWT secret if `PAYLINK_JWT_SECRET` is unset.
+
+**Manual equivalent:**
+```bash
+docker compose stop api mock-billers
+docker compose up -d --wait postgres rabbitmq
+docker compose run --rm migrate
+dotnet run --project src/PayLink.Api --launch-profile http
+```
+
+---
+
+## Authentication and Roles
+
+Every endpoint except `GET /`, `GET /health`, `GET /db-test`, `GET /openapi/v1.json`, `GET /api/billers[/{id}]`, `POST /api/auth/register`, `POST /api/auth/login`, and `POST /api/callbacks/topupnet` (shared `X-Callback-Token`) requires `Authorization: Bearer <token>`. The legacy `X-Actor-Id` header has been removed.
+
+- Customers self-register with `POST /api/auth/register` as **BASIC** (`5,000 EGP/day`) and may request an upgrade to **VERIFIED** (`30,000 EGP/day`).
+- The bootstrap admin (from `.env`) must change their password on first login, then creates `SUPPORT`, `ADMIN`, and `AGENT` accounts via `POST /api/admin/staff`.
+- Login is rate-limited per IP (`Auth:RateLimitPerMinute`, default `20`) and locks for 15 minutes after 5 consecutive failures.
+- Logout, account disable, and password change increment `token_version` and revoke earlier tokens.
+- `audit_logs` and `ledger_entries` are append-only (enforced by PostgreSQL triggers in migration `006`).
+
+| Role | Capabilities |
 |---|---|
-| Customer | own profile, wallet, ledger, top-up (simulated card), inquiry, pay, request Verified |
-| Agent | own wallet, cash top-ups for customers |
-| Support | payment lookup, customer search, block/unblock, reconciliation |
-| Admin | everything administrative: staff, customers and verification, billers and services |
+| `CUSTOMER` | Own profile, wallet, ledger, `SIMULATED_CARD` top-up, inquiry, pay, request Verified, request refund on `COMPLETED` payments |
+| `AGENT` | Own wallet, `AGENT_CASH` top-ups for customers, pay on behalf of active customers (earns 40% fee commission) |
+| `SUPPORT` | Payment lookup by reference, customer search, block/unblock accounts, reconciliation CSV uploads/reports, approve/decline refund requests |
+| `ADMIN` | Staff management, customer verification approvals, biller/service CRUD, runtime fees/limits/promotions, daily stats, filterable audit logs |
 
-Login is rate limited per IP (`Auth:RateLimitPerMinute`, default 20) and an account locks for 15 minutes after 5 consecutive failures. Logging out, disabling an account or changing a password revokes earlier tokens. Audit and ledger rows are append-only (enforced by database triggers).
+---
 
-## Endpoints
+## Implemented Endpoints
+
+OpenAPI specification: **`GET /openapi/v1.json`**.
 
 | Area | Endpoints |
 |---|---|
-| Authentication | `POST /api/auth/register`, `/login`, `/logout`, `/change-password`; `GET /api/auth/me` |
-| Wallet | `GET /api/me/wallet`, `GET /api/wallets/{id}` and `/ledger` (owner, support or admin), `POST /api/wallets/{id}/top-ups` |
-| Customer self-service | `POST/GET /api/me/verification-requests` |
-| Staff (admin) | `GET/POST /api/admin/staff`, `PUT /api/admin/staff/{id}` |
-| Customers (admin, support read) | `GET /api/admin/customers[?search=]`, `GET /api/admin/customers/{id}`, `PUT /api/admin/customers/{id}/verification`, `GET /api/admin/verification-requests`, `POST .../{id}/approve` and `/reject` |
-| Biller catalog (customer) | `GET /api/billers`, `GET /api/billers/{id}` |
-| Biller catalog (admin) | `GET/POST /api/admin/billers`, `PUT /api/admin/billers/{id}`, `POST /api/admin/billers/{id}/disable` and `/enable`, `POST /api/admin/billers/{id}/services`, `PUT /api/admin/services/{id}`, `POST /api/admin/services/{id}/disable` and `/enable` |
-| Payments | `POST /api/bills/inquiry`, `POST /api/payments` (header `Idempotency-Key`), `GET /api/payments/{id}`, `POST /api/callbacks/topupnet` |
-| Support | `GET /api/support/payments/{reference}`, `POST /api/support/accounts/{userId}/block` and `/unblock` |
-| Reconciliation (support) | `POST /api/support/reconciliation/runs?billerCode=&businessDate=`, `GET /api/support/reconciliation/runs/{id}` |
+| Health | `GET /`, `GET /health`, `GET /db-test` |
+| Auth | `POST /api/auth/register`, `/login`, `/logout`, `/change-password`; `GET /api/auth/me` |
+| Wallets | `GET /api/me/wallet`, `GET /api/wallets/{id}`, `GET /api/wallets/{id}/ledger`, `POST /api/wallets/{id}/top-ups` |
+| Verification | `POST/GET /api/me/verification-requests`, `GET /api/admin/verification-requests`, `POST .../{id}/approve` & `/reject`, `PUT /api/admin/customers/{id}/verification` |
+| Staff & Customers | `GET/POST /api/admin/staff`, `PUT /api/admin/staff/{id}`, `GET /api/admin/customers[?search=]`, `GET /api/admin/customers/{id}` |
+| Catalog (public) | `GET /api/billers`, `GET /api/billers/{id}` |
+| Catalog (admin) | `GET/POST /api/admin/billers`, `PUT /api/admin/billers/{id}`, `POST .../{id}/enable` & `/disable`, `POST /api/admin/billers/{id}/services`, `PUT /api/admin/services/{id}`, `POST .../{id}/enable` & `/disable` |
+| Payments | `POST /api/bills/inquiry`, `POST /api/payments` (`Idempotency-Key` header), `GET /api/payments/{id}`, `POST /api/callbacks/topupnet` |
+| Agent (FR-17) | `GET /api/agent/customers[?search=]`, `POST /api/agent/payments` (`Idempotency-Key`), `GET /api/agent/payments` |
+| Refunds (FR-27) | `POST /api/payments/{id}/refund-requests`, `GET /api/me/refund-requests`, `GET /api/support/refund-requests`, `POST .../{id}/approve` & `/reject` |
+| Support | `GET /api/support/payments/{reference}`, `POST /api/support/accounts/{userId}/block` & `/unblock` |
+| Reconciliation | `POST /api/support/reconciliation/runs?billerCode=&businessDate=` (`text/csv`), `GET /api/support/reconciliation/runs/{id}` |
+| Admin Config (FR-24) | `GET /api/admin/config`, `PUT /api/admin/config/limits`, `PUT /api/admin/config/fees/{serviceId}`, `POST/PUT/DELETE /api/admin/config/promotions[/{id}]` |
+| Reporting & Audit | `GET /api/admin/stats/daily[?date=yyyy-MM-dd]` (FR-28), `GET /api/admin/audit-logs` (FR-25) |
 
-OpenAPI document: `GET /openapi/v1.json`.
+### Simulating Mock Biller Failures
 
-To make a mock biller fail on purpose, use a meter, account or phone number ending in `000` (refused) or `999` (slower than the 10 s timeout).
+- Account / meter / phone ending in **`000`** → refused immediately (`Failed → Refunded`, hold released).
+- Account / meter / phone ending in **`999`** → sleeps 12 s (exceeds 10 s timeout → `Unknown`, money stays held until re-query or reconciliation).
+- SMS outage simulation: `curl -X POST http://localhost:5200/notifications/sms/down` (restore with `/up`); inspect delivered messages at `GET http://localhost:5200/notifications/sent`.
 
-## Develop and test
+---
+
+## Testing & Smoke Verification
+
+### Full CI-equivalent test suite (Linux / macOS / Git Bash)
 
 ```bash
-docker compose up -d --wait postgres migrate rabbitmq   # database with the schema, and the broker
-docker compose stop api                                 # a running API would take the tests' messages
+./scripts/test-local.sh
+```
+
+### Manual test run (bash)
+
+```bash
+docker compose up -d --wait postgres rabbitmq
+docker compose run --rm migrate
+docker compose stop api
 export PAYLINK_TEST_DB="Host=localhost;Port=5432;Database=paylink;Username=paylink_user;Password=change-me-local-only"
 export PAYLINK_TEST_RABBITMQ=localhost PAYLINK_TEST_RABBITMQ_USER=paylink PAYLINK_TEST_RABBITMQ_PASSWORD=change-me-local-only
-dotnet test PayLink.slnx
+dotnet test PayLink.slnx --configuration Release
 ```
 
-Without `PAYLINK_TEST_DB` the tests that need a database are reported as skipped, and without `PAYLINK_TEST_RABBITMQ` the broker tests are too; unit tests still run. CI sets it, applies migrations with `migrations/run.sh`, and publishes a coverage report on every push.
+### Manual test run (Windows PowerShell)
 
-Migrations are plain SQL named `NNN_description.sql`. `migrations/run.sh` applies each file once and records it in `schema_migrations`, so it is safe to run repeatedly.
+```powershell
+docker compose up -d --wait postgres rabbitmq
+docker compose run --rm migrate
+docker compose stop api
+$env:PAYLINK_TEST_DB="Host=localhost;Port=5432;Database=paylink;Username=paylink_user;Password=change-me-local-only"
+$env:PAYLINK_TEST_RABBITMQ="localhost"
+$env:PAYLINK_TEST_RABBITMQ_USER="paylink"
+$env:PAYLINK_TEST_RABBITMQ_PASSWORD="change-me-local-only"
+dotnet test PayLink.slnx --configuration Release
+```
 
-## Documentation
+Without `PAYLINK_TEST_DB` / `PAYLINK_TEST_RABBITMQ`, database and RabbitMQ integration tests are **skipped** while pure unit tests still run. In CI, `PAYLINK_REQUIRE_INTEGRATION=true` makes missing services fail loudly.
 
-`docs/requirements.md`, `docs/design/` (PlantUML), `docs/adr/` (architecture decisions), `docs/prompt-log.md`.
-
-## Notifications and recovery
-
-SMS and push are queued when a payment completes or fails, released by the RabbitMQ event and then sent: one attempt plus 3 retries (30 s apart), then `UNDELIVERED`. The status is shown in `GET /api/support/payments/{reference}`.
-
-A second worker moves payments left in `SENT_TO_BILLER` for 120 s to `UNKNOWN`, and re-queries `UNKNOWN` payments 1, 5 and 15 minutes later. Silence never causes a refund.
-
-To simulate an SMS outage: `curl -X POST localhost:5200/notifications/sms/down` (and `/up`). Sent messages: `GET localhost:5200/notifications/sent`.
-
-Settings: `Recovery:StuckAfterSeconds`, `Recovery:RetryAfterSeconds`, `Notifications:RetryDelaySeconds`, `Workers:PollSeconds`.
-
-## Reconciliation
-
-The request body is the CSV file. Header `reference,amount,status`; the amount is the bill amount without the PayLink fee; status is `SETTLED` or `FAILED`. At most 1,000,000 bytes and 10,000 records.
+### End-to-end smoke test (against running Compose stack)
 
 ```bash
-# SUPPORT_TOKEN: accessToken from POST /api/auth/login for a Support account
-printf 'reference,amount,status\nPL-<reference of a payment>,100.00,SETTLED\n' > settlement.csv
-curl -i -X POST "localhost:5100/api/support/reconciliation/runs?billerCode=ELECTROCO&businessDate=$(date +%F)" \
-  -H "Authorization: Bearer $SUPPORT_TOKEN" -H "Content-Type: text/csv" --data-binary @settlement.csv
-curl "localhost:5100/api/support/reconciliation/runs/<id>" -H "Authorization: Bearer $SUPPORT_TOKEN"
+bash scripts/smoke.sh
 ```
 
-Submission answers `202` with the run id; the report is `PENDING` until the consumer finishes. The same content for the same biller answers `409`. Difference types: `SETTLED_BUT_FAILED`, `STATUS_MISMATCH`, `AMOUNT_MISMATCH`, `UNKNOWN_TO_PAYLINK` (not a payment of this biller) and `MISSING_FROM_FILE` (completed on the business date, Cairo time, but not listed in this file). Reconciliation never changes a payment or moves money.
+---
 
-## Messaging
+## Messaging, Reconciliation, and ElectroCo v2
 
-Events go through a PostgreSQL outbox to RabbitMQ; see [ADR-004](docs/adr/ADR-004-rabbitmq-messaging.md). A message that keeps failing lands in `paylink.notifications.dead` or `paylink.reconciliation.dead`. After fixing the cause, publish it again (its id is in the dead-lettered message):
+- **RabbitMQ & Transactional Outbox:** Payment completion/failure and settlement uploads commit business rows + `outbox_messages` together, published to durable topic exchange `paylink.events`. Failed messages retry via `<queue>.retry` (10 s TTL) and land in `<queue>.dead` after `RabbitMq:MaxDeliveryAttempts` (default 10). Re-queue a dead-lettered message after fixing the cause:
+  ```sql
+  UPDATE outbox_messages SET published_at = NULL WHERE id = '<message id>';
+  ```
+  Without `RabbitMq__Host`, polling workers handle notifications and reconciliation automatically. See [ADR-004](docs/adr/ADR-004-rabbitmq-messaging.md).
+- **Reconciliation CSV:** Header `reference,amount,status` (bill amount without fee; `SETTLED` or `FAILED`; max 1,000,000 bytes / 10,000 rows). Upload returns `202` with run ID; duplicate content for the same biller returns `409`.
+- **ElectroCo API v2:** Uses renamed snake_case fields, integer piasters, and `HMAC-SHA256` request signing (`ELECTROCO_SIGNING_SECRET`). Details: [docs/electroco-v2.md](docs/electroco-v2.md).
 
-```sql
-UPDATE outbox_messages SET published_at = NULL WHERE id = '<message id>';
-```
+---
 
-Without `RabbitMq__Host` (for example `dotnet run` alone) there is no broker: notifications and settlement files are processed by polling workers.
+## Documentation Index
 
-## ElectroCo API v2
-
-ElectroCo is called through its v2 API: renamed fields, amounts in integer piasters, every request signed with HMAC-SHA256. Only the ElectroCo adapter and its mock know this; PayLink still uses decimal EGP. The API and the mock ElectroCo need the same secret: set `ELECTROCO_SIGNING_SECRET` in `.env` (see `.env.example`; Docker Compose passes it as `Billers__ElectroCo__SigningSecret` and `ElectroCo__SigningSecret`). Without it the API sends nothing to ElectroCo and treats each call as "no answer". Details, contract and assumptions: [docs/electroco-v2.md](docs/electroco-v2.md).
+- **Final Report:** [docs/final-report.pdf](docs/final-report.pdf) | [docs/final-report.md](docs/final-report.md)
+- **Demo Script (8 min, script only — no video included):** [docs/demo-script.md](docs/demo-script.md)
+- **Design Patterns (5 patterns):** [docs/design-patterns.md](docs/design-patterns.md)
+- **ADRs (ADR-001 to ADR-004):** [docs/adr/README.md](docs/adr/README.md)
+- **Deployment, Health Checks & Cloud Comparison:** [docs/deployment.md](docs/deployment.md)
+- **AI Prompt Log:** [docs/prompt-log.md](docs/prompt-log.md)
+- **Requirements & UML:** [docs/requirements.md](docs/requirements.md) | [docs/design/README.md](docs/design/README.md)
+- **ElectroCo v2 Contract:** [docs/electroco-v2.md](docs/electroco-v2.md)
+- **GUI Guide:** [gui/README.md](gui/README.md)
+- **Verification Records:** [docs/testing/VERIFICATION_2026-12-18.md](docs/testing/VERIFICATION_2026-12-18.md) | [docs/testing/TDD_EVIDENCE.md](docs/testing/TDD_EVIDENCE.md)

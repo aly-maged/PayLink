@@ -59,3 +59,11 @@ Other reads stay allowed: for example the admin check reads `users.role` without
 ## Amendment (17 December 2026): reconciliation and messaging tables
 
 The reconciliation tables arrived in migration `005` (`004` was taken by the velocity reset). Reconciliation reads `payments`, `payment_events` and `billers` and writes none of them. `outbox_messages` and `processed_messages` are shared infrastructure, written only through `Outbox` and `Inbox` inside the caller's transaction. See ADR-004.
+
+## Amendment (18 December 2026): authentication, refund reasons, and reporting indexes
+
+Migrations `006`–`008` extended the schema to **22 application tables** (plus `schema_migrations` created by `migrations/run.sh`, 23 tables total in PostgreSQL):
+
+- `006_authentication.sql`: added auth/lockout/token-revocation columns to `users`, added `verification_requests` (owned by Accounts & Wallet / Security), and added database triggers enforcing append-only behavior on `audit_logs` (no `UPDATE`, `DELETE`, or `TRUNCATE`) and `ledger_entries` (no `UPDATE` or `DELETE`).
+- `007_refund_reasons.sql`: added `request_reason` and `decision_reason` to `refunds` (owned by Payment Processing) to support the FR-27 customer refund request workflow.
+- `008_audit_and_stats_indexes.sql`: added read indexes on `audit_logs` and `ledger_entries` for admin reporting (FR-25, FR-28). No ownership boundaries changed; `AdminReportingService` performs read-only queries.

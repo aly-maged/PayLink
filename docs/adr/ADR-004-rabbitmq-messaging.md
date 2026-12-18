@@ -1,7 +1,7 @@
 # ADR-004: RabbitMQ for Notifications and Reconciliation
 
-- **Status:** Proposed (awaiting team acceptance)
-- **Date:** 17 December 2026
+- **Status:** Proposed (awaiting team acceptance — implemented in code, pending explicit team sign-off)
+- **Date:** 17 December 2026 (reviewed against source 18 December 2026)
 - **Implements:** ADR-001 (evolve these two modules) and ADR-002 (events through a broker)
 
 ## Context
