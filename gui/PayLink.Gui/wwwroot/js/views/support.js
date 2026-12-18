@@ -136,3 +136,64 @@ function renderReport(r) {
             h('td', null, badge(d.reviewStatus)))))))),
     h('p', { class: 'muted', style: 'font-size:12.5px' }, 'Reconciliation only reports differences; it never changes a payment or moves money.'));
 }
+
+// ---------- refund requests (FR-27) ----------
+export const refunds = {
+  async render(ctx) {
+    ctx.setHeader('Refund requests', 'Approve or decline customer refund requests for completed payments');
+    let statusFilter = 'PENDING';
+    const listCard = h('div', { class: 'card' });
+
+    const load = async () => {
+      const items = await support.refundRequests(statusFilter === 'ALL' ? '' : statusFilter);
+      listCard.replaceChildren(
+        items.length === 0 ? emptyState('No refund requests', `No ${statusFilter.toLowerCase()} refund requests.`, 'undo') :
+          h('div', { class: 'table-wrap' }, h('table', null,
+            h('thead', null, h('tr', null, ['Payment', 'Customer', 'Reason', 'Amount', 'Status', ''].map(t => h('th', null, t)))),
+            h('tbody', null, items.map(r => h('tr', null,
+              h('td', null, h('b', null, r.serviceName), h('div', { class: 'mono muted' }, r.paymentReference)),
+              h('td', null, r.customerName, h('div', { class: 'muted mono' }, r.customerEmail || r.customerId)),
+              h('td', null, r.requestReason || '—', r.decisionReason ? h('div', { class: 'muted', style: 'font-size:12px' }, `Decision: ${r.decisionReason}`) : null),
+              h('td', { class: 'nowrap' }, money(r.amount)),
+              h('td', null, badge(r.status)),
+              h('td', { class: 'right nowrap' }, r.status === 'PENDING'
+                ? h('div', { class: 'row', style: 'justify-content:flex-end' },
+                    h('button', { class: 'btn btn-primary btn-sm', onclick: () => decideModal(r, true) }, 'Approve'),
+                    h('button', { class: 'btn btn-danger btn-sm', onclick: () => decideModal(r, false) }, 'Decline'))
+                : h('span', { class: 'muted' }, dateTime(r.decidedAt)))))))));
+    };
+
+    function decideModal(r, approve) {
+      const reason = input({ placeholder: approve ? 'Reason for approving refund' : 'Reason for declining refund' });
+      const err = h('div');
+      const go = h('button', { class: `btn ${approve ? 'btn-primary' : 'btn-danger'}` }, approve ? 'Approve & credit wallet' : 'Decline request');
+      const m = modal({
+        title: `${approve ? 'Approve' : 'Decline'} refund · ${r.paymentReference}`,
+        body: h('div', null, err,
+          h('p', { class: 'muted', style: 'margin-bottom:12px' }, `${r.customerName} · ${money(r.amount)} · Customer reason: ${r.requestReason || '—'}`),
+          field('Decision reason', reason)),
+        footer: [h('button', { class: 'btn btn-outline', onclick: () => m.close() }, 'Cancel'), go],
+      });
+      go.addEventListener('click', async () => {
+        err.replaceChildren();
+        try {
+          await busy(go, () => approve ? support.approveRefund(r.id, reason.value.trim()) : support.rejectRefund(r.id, reason.value.trim()));
+          m.close(); toast(approve ? 'Refund approved and credited' : 'Refund declined'); await load();
+        } catch (e) { err.append(alertBox('error', e.message)); }
+      });
+    }
+
+    const chips = h('div', { class: 'chips' }, ['PENDING', 'APPROVED', 'DECLINED', 'ALL'].map(s =>
+      h('button', {
+        class: `chip ${s === statusFilter ? 'active' : ''}`,
+        onclick: async (e) => {
+          statusFilter = s;
+          chips.querySelectorAll('.chip').forEach(c => c.classList.toggle('active', c === e.currentTarget));
+          await load();
+        },
+      }, pretty(s))));
+
+    clear(ctx.content).append(h('div', { class: 'stack' }, h('div', { class: 'toolbar' }, chips), listCard));
+    await load();
+  },
+};

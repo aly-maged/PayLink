@@ -81,11 +81,17 @@ public sealed class NotificationDispatcher(NpgsqlDataSource dataSource, INotific
         if (!await reader.ReadAsync(ct)) return null;
 
         var reference = reader.GetString(6);
-        var text = reader.GetString(4) == NotificationOutbox.Completed
-            ? string.Create(CultureInfo.InvariantCulture,
-                $"PayLink: payment {reference} of {reader.GetDecimal(7):0.00} EGP completed. Total charged {reader.GetDecimal(8):0.00} EGP.")
-            : string.Create(CultureInfo.InvariantCulture,
-                $"PayLink: payment {reference} of {reader.GetDecimal(7):0.00} EGP failed. {(reader.IsDBNull(9) ? "" : reader.GetString(9) + " ")}{reader.GetDecimal(8):0.00} EGP is back in your wallet.");
+        var text = reader.GetString(4) switch
+        {
+            NotificationOutbox.Completed => string.Create(CultureInfo.InvariantCulture,
+                $"PayLink: payment {reference} of {reader.GetDecimal(7):0.00} EGP completed. Total charged {reader.GetDecimal(8):0.00} EGP."),
+            NotificationOutbox.RefundApproved => string.Create(CultureInfo.InvariantCulture,
+                $"PayLink: refund for payment {reference} of {reader.GetDecimal(8):0.00} EGP was approved and credited to your wallet."),
+            NotificationOutbox.RefundDeclined => string.Create(CultureInfo.InvariantCulture,
+                $"PayLink: refund request for payment {reference} of {reader.GetDecimal(8):0.00} EGP was declined."),
+            _ => string.Create(CultureInfo.InvariantCulture,
+                $"PayLink: payment {reference} of {reader.GetDecimal(7):0.00} EGP failed. {(reader.IsDBNull(9) ? "" : reader.GetString(9) + " ")}{reader.GetDecimal(8):0.00} EGP is back in your wallet."),
+        };
         return (new NotificationMessage(reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.IsDBNull(3) ? null : reader.GetString(3), text),
             reader.GetInt16(5));
     }

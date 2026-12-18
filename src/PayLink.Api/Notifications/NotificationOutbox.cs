@@ -12,6 +12,8 @@ public static class NotificationOutbox
 {
     public const string Completed = "PAYMENT_COMPLETED";
     public const string Failed = "PAYMENT_FAILED";
+    public const string RefundApproved = "REFUND_APPROVED";
+    public const string RefundDeclined = "REFUND_DECLINED";
 
     public static async Task EnqueueAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid paymentId,
         string template, bool viaBroker, CancellationToken ct)
@@ -29,7 +31,16 @@ public static class NotificationOutbox
         var added = await command.ExecuteNonQueryAsync(ct);
 
         if (viaBroker && added > 0)
-            await Outbox.AddAsync(connection, transaction,
-                template == Completed ? "payment.completed" : "payment.failed", new { paymentId, template }, ct);
+        {
+            var eventType = template switch
+            {
+                Completed => "payment.completed",
+                Failed => "payment.failed",
+                RefundApproved => "refund.approved",
+                RefundDeclined => "refund.declined",
+                _ => "payment.updated",
+            };
+            await Outbox.AddAsync(connection, transaction, eventType, new { paymentId, template }, ct);
+        }
     }
 }

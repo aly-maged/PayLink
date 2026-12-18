@@ -2,8 +2,10 @@ using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
 using Npgsql;
 using PayLink.Api;
+using PayLink.Api.Audit;
 using PayLink.Api.Billers;
 using PayLink.Api.Catalog;
+using PayLink.Api.Fees;
 using PayLink.Api.Messaging;
 using PayLink.Api.Notifications;
 using PayLink.Api.Payments;
@@ -37,7 +39,10 @@ builder.Services.AddRateLimiter(options =>
         }));
 });
 builder.Services.AddScoped<CatalogService>();
+builder.Services.AddScoped<AdminConfigService>();
+builder.Services.AddScoped<AdminReportingService>();
 builder.Services.AddScoped<PaymentService>();
+builder.Services.AddScoped<RefundService>();
 builder.Services.AddBillers();
 builder.Services.AddHttpClient<INotificationSender, HttpNotificationSender>((provider, client) =>
 {
@@ -91,7 +96,10 @@ app.MapGet("/db-test", async (NpgsqlDataSource dataSource, CancellationToken can
 app.MapAuthEndpoints();
 app.MapWalletEndpoints();
 app.MapCatalogEndpoints();
+app.MapAdminConfigEndpoints();
+app.MapAdminReportingEndpoints();
 app.MapPaymentEndpoints();
+app.MapRefundEndpoints();
 app.MapReconciliationEndpoints();
 app.MapOpenApi();
 

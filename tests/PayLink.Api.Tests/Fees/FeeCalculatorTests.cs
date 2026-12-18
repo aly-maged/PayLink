@@ -36,4 +36,13 @@ public class FeeCalculatorTests
     [Fact]
     public void Promotion_MakesFeeZero() =>
         Assert.Equal(0m, FeeCalculator.Calculate(Fixed, 350m, promotionActive: true));
+
+    [Theory]
+    [InlineData("2.50", "1.00")]
+    [InlineData("1.85", "0.74")]
+    [InlineData("1.01", "0.40")]
+    [InlineData("1.04", "0.42")]
+    [InlineData("0.00", "0.00")]
+    public void Commission_IsFortyPercentOfFee_RoundedHalfUp(string fee, string expectedCommission) =>
+        Assert.Equal(D(expectedCommission), FeeCalculator.CalculateCommission(D(fee)));
 }

@@ -52,6 +52,34 @@ public static class WalletLedger
         await EntryAsync(c, t, walletId, paymentId, "RELEASE", "AVAILABLE", total, who, "payment failed", ct);
     }
 
+    /// <summary>Credits an agent's commission to their available wallet balance (FR-17).</summary>
+    public static async Task CreditCommissionAsync(NpgsqlConnection c, NpgsqlTransaction t, Guid agentUserId, Guid paymentId, decimal commission, string who, CancellationToken ct)
+    {
+        if (commission <= 0m) return;
+
+        Guid agentWallet;
+        await using (var command = new NpgsqlCommand("SELECT id FROM wallets WHERE user_id = @user FOR UPDATE", c, t))
+        {
+            command.Parameters.AddWithValue("user", agentUserId);
+            agentWallet = (Guid?)await command.ExecuteScalarAsync(ct)
+                ?? throw new InvalidOperationException("Agent wallet was not found.");
+        }
+
+        await EntryAsync(c, t, agentWallet, paymentId, "COMMISSION", "AVAILABLE", commission, who, "agent payment commission", ct);
+    }
+
+    /// <summary>Returns the full paid total to the customer and reverses fee income on an approved FR-27 refund.</summary>
+    public static async Task RefundCustomerAsync(NpgsqlConnection c, NpgsqlTransaction t, Guid customerWalletId, Guid paymentId,
+        decimal total, decimal fee, string who, string reason, CancellationToken ct)
+    {
+        await EntryAsync(c, t, customerWalletId, paymentId, "REFUND", "AVAILABLE", total, who, reason, ct);
+        if (fee <= 0m) return;
+
+        await using var command = new NpgsqlCommand("SELECT id FROM wallets WHERE user_id IS NULL", c, t);
+        var systemWallet = (Guid)(await command.ExecuteScalarAsync(ct))!;
+        await EntryAsync(c, t, systemWallet, paymentId, "REFUND", "AVAILABLE", -fee, who, "refund fee reversal", ct);
+    }
+
     public static Task SetBlockedUntilAsync(NpgsqlConnection c, NpgsqlTransaction t, Guid userId, DateTimeOffset? until, CancellationToken ct) =>
         ExecuteAsync(c, t, "UPDATE users SET blocked_until = @until WHERE id = @user", ct,
             ("user", userId), ("until", (object?)until?.ToUniversalTime() ?? DBNull.Value));
