@@ -147,7 +147,7 @@ jobs:
   deploy:
     needs: [build-and-test, smoke-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     concurrency: paylink-deploy
     steps:
       - uses: actions/checkout@v4
