@@ -86,7 +86,7 @@ public sealed class NotificationDispatcher(NpgsqlDataSource dataSource, INotific
                 $"PayLink: payment {reference} of {reader.GetDecimal(7):0.00} EGP completed. Total charged {reader.GetDecimal(8):0.00} EGP.")
             : string.Create(CultureInfo.InvariantCulture,
                 $"PayLink: payment {reference} of {reader.GetDecimal(7):0.00} EGP failed. {(reader.IsDBNull(9) ? "" : reader.GetString(9) + " ")}{reader.GetDecimal(8):0.00} EGP is back in your wallet.");
-        return (new NotificationMessage(reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.IsDBNull(3) ? null : reader.GetString(3), text),
+        return (new NotificationMessage(reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetString(3), text),
             reader.GetInt16(5));
     }
 }

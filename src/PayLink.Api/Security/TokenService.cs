@@ -40,12 +40,8 @@ public sealed class TokenService
         var expires = now + lifetime;
         var payload = JsonSerializer.Serialize(new Dictionary<string, object>
         {
-            ["sub"] = userId.ToString(),
-            ["role"] = role,
-            ["tv"] = tokenVersion,
-            ["iat"] = now.ToUnixTimeSeconds(),
-            ["exp"] = expires.ToUnixTimeSeconds(),
-            ["jti"] = Guid.NewGuid().ToString("N"),
+            ["sub"] = userId.ToString(), ["role"] = role, ["tv"] = tokenVersion,
+            ["iat"] = now.ToUnixTimeSeconds(), ["exp"] = expires.ToUnixTimeSeconds(), ["jti"] = Guid.NewGuid().ToString("N"),
         });
         var unsigned = $"{B64(Encoding.UTF8.GetBytes(HeaderJson))}.{B64(Encoding.UTF8.GetBytes(payload))}";
         return ($"{unsigned}.{B64(Sign(unsigned))}", expires);
