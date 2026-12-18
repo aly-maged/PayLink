@@ -15,3 +15,8 @@ Keep the repository private: a self-hosted runner executes repository code on yo
 the job fails. Manual rollback to an earlier commit:
 
     IMAGE_TAG=<old-sha> docker compose up -d --no-build --no-deps api
+
+## Rollback details (18 Dec 2026)
+Compose now tags images `paylink-api:<IMAGE_TAG>`, so the previous release's image stays on the machine and `deploy.sh` can
+restart it. The very first deploy after this change has no tagged previous image, so a failure then needs a manual fix.
+Set all repository secrets listed in the workflow: an empty one silently falls back to the local-development default.

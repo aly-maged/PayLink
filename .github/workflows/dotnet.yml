@@ -52,6 +52,8 @@ jobs:
       PAYLINK_TEST_RABBITMQ: localhost
       PAYLINK_TEST_RABBITMQ_USER: paylink
       PAYLINK_TEST_RABBITMQ_PASSWORD: ci-only-password
+      # Integration tests must run against the real services above: a missing setting fails them instead of skipping.
+      PAYLINK_REQUIRE_INTEGRATION: "true"
 
     steps:
       - name: Checkout repository
@@ -77,15 +79,22 @@ jobs:
       - name: Run tests with coverage
         run: >
           dotnet test PayLink.slnx --configuration Release --no-build --no-restore
-          --collect:"XPlat Code Coverage" --results-directory ./coverage
+          --logger "trx;LogFileName=results.trx" --collect:"XPlat Code Coverage" --results-directory ./coverage
+
+      - name: Fail if any test was skipped or not run
+        run: python3 scripts/assert-no-skipped-tests.py "coverage/**/*.trx"
 
       - name: Report coverage
         if: always()
         run: |
           dotnet tool install --global dotnet-reportgenerator-globaltool
+          export PATH="$PATH:$HOME/.dotnet/tools"
           reportgenerator -reports:"coverage/**/coverage.cobertura.xml" -targetdir:coverage/report -reporttypes:"MarkdownSummaryGithub;TextSummary"
           cat coverage/report/SummaryGithub.md >> "$GITHUB_STEP_SUMMARY"
           cat coverage/report/Summary.txt
+
+      - name: Enforce 70% line coverage on domain logic (NFR-6, D-22)
+        run: python3 scripts/check-coverage.py --threshold 70 "coverage/**/coverage.cobertura.xml" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage report
         if: always()
@@ -94,22 +103,56 @@ jobs:
           name: coverage-report
           path: coverage/report
 
+      - name: Validate docker-compose.yml
+        run: PAYLINK_JWT_SECRET=ci-only-validation-secret docker compose config --quiet
+
       - name: Build Docker images
         run: |
           docker build -f src/PayLink.Api/Dockerfile -t paylink-api:${{ github.sha }} .
           docker build -f mocks/PayLink.MockBillers/Dockerfile -t paylink-mock-billers:${{ github.sha }} .
+
+  # Starts the built stack from the compose file and runs the end-to-end smoke script against it.
+  smoke-test:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: ci-only-password
+      RABBITMQ_PASSWORD: ci-only-password
+      PAYLINK_JWT_SECRET: ci-only-smoke-test-jwt-secret-0123456789abcdef
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the stack
+        run: docker compose up -d --build
+      - name: Wait for /health
+        run: |
+          for _ in $(seq 1 60); do
+            curl --fail --silent --max-time 3 http://localhost:5100/health && exit 0
+            sleep 2
+          done
+          echo "API did not become healthy" >&2
+          exit 1
+      - name: Smoke test
+        run: bash scripts/smoke.sh
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs --tail 100
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
 
   # Runs only on main, on a self-hosted runner installed on the machine that hosts the stack.
   # Setup: docs/deployment.md. Required repository secrets: POSTGRES_PASSWORD, PAYLINK_JWT_SECRET,
   # RABBITMQ_PASSWORD, ELECTROCO_SIGNING_SECRET, TOPUPNET_CALLBACK_TOKEN; optional PAYLINK_ADMIN_EMAIL / PAYLINK_ADMIN_PASSWORD
   # (first administrator, used only while no admin exists).
   deploy:
-    needs: build-and-test
+    needs: [build-and-test, smoke-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: self-hosted
+    concurrency: paylink-deploy
     steps:
       - uses: actions/checkout@v4
       - name: Deploy the stack, check health, roll back on failure
+        shell: bash
         env:
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
           PAYLINK_JWT_SECRET: ${{ secrets.PAYLINK_JWT_SECRET }}
@@ -119,4 +162,4 @@ jobs:
           PAYLINK_ADMIN_EMAIL: ${{ secrets.PAYLINK_ADMIN_EMAIL }}
           PAYLINK_ADMIN_PASSWORD: ${{ secrets.PAYLINK_ADMIN_PASSWORD }}
           IMAGE_TAG: ${{ github.sha }}
-        run: bash scripts/deploy.sh
+        run: ./scripts/deploy.sh

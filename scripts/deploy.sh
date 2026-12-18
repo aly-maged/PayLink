@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Deploys the compose stack and rolls the API back to the previous image if the health check fails.
-# Migrations are additive, so the previous image still works against the newer schema.
+# Images are tagged paylink-api:<IMAGE_TAG> (see docker-compose.yml), so the previous release's image is still on the
+# machine after a new build. Migrations are additive, so the previous image still works against the newer schema.
 set -euo pipefail
 
 : "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}"
@@ -9,6 +10,11 @@ set -euo pipefail
 export POSTGRES_PASSWORD IMAGE_TAG PAYLINK_JWT_SECRET
 HEALTH_URL="${HEALTH_URL:-http://localhost:5100/health}"
 
+for name in RABBITMQ_PASSWORD ELECTROCO_SIGNING_SECRET TOPUPNET_CALLBACK_TOKEN; do
+  [[ -n "${!name:-}" ]] || echo "WARNING: $name is empty, the local-development default from docker-compose.yml is used" >&2
+done
+
+# The image the running API container uses, for example paylink-api:3f2a9c1 (empty on a first deployment).
 previous="$(docker inspect --format '{{.Config.Image}}' paylink-api 2>/dev/null || true)"
 
 healthy() {
@@ -31,8 +37,21 @@ if [[ -z "$previous" ]]; then
   echo "No previous image to roll back to" >&2
   exit 1
 fi
+previous_tag="${previous##*:}"
+if [[ "$previous" != paylink-api:* ]] || ! docker image inspect "paylink-api:${previous_tag}" >/dev/null 2>&1; then
+  echo "Previous image '${previous}' is not a tagged paylink-api image that is still available; roll back by hand" >&2
+  exit 1
+fi
+if [[ "$previous_tag" == "$IMAGE_TAG" ]]; then
+  echo "The previous image has the same tag as this release; nothing older to roll back to" >&2
+  exit 1
+fi
 
 echo "Rolling back to ${previous}" >&2
-IMAGE_TAG="${previous##*:}" docker compose up -d --no-build --no-deps api
-healthy && echo "Rollback succeeded" >&2 || echo "Rollback is unhealthy, fix by hand" >&2
+IMAGE_TAG="$previous_tag" docker compose up -d --no-build --no-deps api
+if healthy; then
+  echo "Rollback succeeded; the deployment still failed" >&2
+else
+  echo "Rollback is unhealthy, fix by hand" >&2
+fi
 exit 1

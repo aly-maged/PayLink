@@ -55,6 +55,19 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
         if (await FindByKeyAsync(customerId, key, hash, ct) is { } replay) return (replay, false);
 
         var (service, biller, adapter, inputs) = await ResolveAsync(request.ServiceId, request.Inputs, ct);
+
+        // D-16: for a biller with a live inquiry (ElectroCo, AquaCo) the payment must equal the bill the biller reports now.
+        // Checked before any row, hold or ledger entry exists, so a mismatch or a failed inquiry moves no money.
+        // A replay was answered above and never reaches this point, so it does not depend on the biller being reachable.
+        if (adapter.SupportsInquiry)
+        {
+            var due = await adapter.InquireAsync(inputs, ct)
+                ?? throw new PaymentRequestException(502, $"{biller.Name} could not confirm the bill, so nothing was charged. Try again later.");
+            if (due != request.Amount)
+                throw new PaymentRequestException(422,
+                    string.Create(CultureInfo.InvariantCulture, $"The amount must equal the bill from {biller.Name}: {due:0.00} EGP. Nothing was charged."));
+        }
+
         var id = Guid.NewGuid();
         var reference = "PL-" + id.ToString("N").ToUpperInvariant();
         var who = customerId.ToString();

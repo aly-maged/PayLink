@@ -26,13 +26,7 @@ Settings are in `gui/PayLink.Gui/appsettings.json`: `Urls` (GUI address), `Gui:A
 
 ## Signing in
 
-The API has **no login endpoint**: it identifies the caller by the `X-Actor-Id` header (a user id) and checks that user's role. The GUI follows that, and verifies your id against the API before letting you in:
-
-| Role | What you enter | Check made |
-|---|---|---|
-| Customer | user id + wallet id (shown when the account is created; "Create an account" is on the sign-in page) | wallet exists, belongs to that user, user is a CUSTOMER |
-| Support | user id (seeded: `…0a2`, one click) | a support-only endpoint accepts it |
-| Admin | user id (seeded: `…0a1`, one click) | an admin-only endpoint accepts it |
+The API issues a bearer token at `POST /api/auth/login` (email and password), and the GUI sends it on every call. Customers can register on the sign-in page; Support, Admin and Agent accounts are created by an administrator (`POST /api/admin/staff`) or by the first-run admin settings in the main README. The token is kept in `sessionStorage` and disappears when the tab is closed.
 
 ## What is implemented (all backed by real endpoints)
 
@@ -49,5 +43,5 @@ Safety rules honoured: a payment is shown as successful only when the API says `
 - **No endpoint lists a customer's payments.** The Payments tab shows payments made *from this browser* (ids kept in local storage) with live status, plus a lookup by payment id. Wallet activity comes from the ledger and is complete.
 - **Notifications** are only exposed to support, per payment reference, so customers do not have a notifications page.
 - Names are not stored by the API, so a returning customer is shown as "Customer".
-- `X-Actor-Id` is a development stand-in for authentication (see the main README): do not expose the API or the GUI publicly.
+- Tokens live in `sessionStorage`; serve the GUI and API over HTTPS before exposing them publicly.
 - Layout is designed for desktop; on a phone-width window the side menu is hidden.

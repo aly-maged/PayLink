@@ -65,7 +65,7 @@ public class ReliabilityTests : IClassFixture<WebApplicationFactory<Program>>
             Content = JsonContent.Create(new
             {
                 serviceId = Electricity,
-                amount = 100m,
+                amount = MockBillerHost.DefaultBill, // D-16: the payment equals the bill
                 inputs = new Dictionary<string, string> { ["meter_number"] = meter }
             }),
         };
