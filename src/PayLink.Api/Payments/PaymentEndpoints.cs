@@ -12,18 +12,21 @@ public static class PaymentEndpoints
     {
         var api = app.MapGroup("/api").WithTags("Payments");
 
-        api.MapPost("/bills/inquiry", (InquiryRequest body, HttpRequest http, ActorService actors, PaymentService payments, CancellationToken ct) =>
+        api.MapPost("/bills/inquiry", (InquiryRequest? body, HttpRequest http, ActorService actors, PaymentService payments, CancellationToken ct) =>
             RunAsync(async () =>
             {
                 var actor = await actors.RequireAnyRoleAsync(http, ct, ActorService.Customer, ActorService.Agent);
-                return actor.Error ?? Results.Ok(await payments.InquireAsync(body, ct));
+                if (actor.Error is not null) return actor.Error;
+                if (body is null) return Results.BadRequest(new { error = "A JSON request body is required." });
+                return Results.Ok(await payments.InquireAsync(body, ct));
             }));
 
-        api.MapPost("/payments", (PayRequest body, HttpRequest http, ActorService actors, PaymentService payments, CancellationToken ct) =>
+        api.MapPost("/payments", (PayRequest? body, HttpRequest http, ActorService actors, PaymentService payments, CancellationToken ct) =>
             RunAsync(async () =>
             {
                 var actor = await actors.RequireRoleAsync(http, "CUSTOMER", ct);
                 if (actor.Error is not null) return actor.Error;
+                if (body is null) return Results.BadRequest(new { error = "A JSON request body is required." });
                 var (payment, created) = await payments.PayAsync(actor.ActorId!.Value, http.Headers["Idempotency-Key"], body, ct);
                 return created ? Results.Created($"/api/payments/{payment.Id}", payment) : Results.Ok(payment);
             }));

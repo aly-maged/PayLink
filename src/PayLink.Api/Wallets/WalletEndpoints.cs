@@ -30,11 +30,12 @@ public static class WalletEndpoints
                 return result is null ? Results.NotFound(new { error = "Wallet was not found." }) : Results.Ok(result);
             })).WithSummary("Wallet owner, SUPPORT or ADMIN. Transaction (ledger) history, newest first.");
 
-        wallets.MapPost("/{walletId:guid}/top-ups", (Guid walletId, TopUpRequest body, HttpRequest http, ActorService actors, WalletService service, CancellationToken ct) =>
+        wallets.MapPost("/{walletId:guid}/top-ups", (Guid walletId, TopUpRequest? body, HttpRequest http, ActorService actors, WalletService service, CancellationToken ct) =>
             Async(http, actors, ct, [ActorService.Customer, ActorService.Agent], async (actor, role) =>
             {
                 // A customer may only add money to their own wallet with the simulated card; only an agent takes cash,
                 // and the agent id is always the authenticated agent, never a value from the request body.
+                if (body is null) return Results.BadRequest(new { error = "A JSON request body is required." });
                 TopUpRequest safe;
                 if (role == ActorService.Customer)
                 {
