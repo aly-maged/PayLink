@@ -39,6 +39,7 @@ public class ReliabilityTests : IClassFixture<WebApplicationFactory<Program>>
         {
             builder.UseSetting("ConnectionStrings:PayLink", RequiresDatabaseFactAttribute.ConnectionString ?? "");
             builder.UseSetting("Workers:Enabled", "false");
+            TestApp.ApplyAuthSettings(builder);
             builder.UseSetting("Billers:ElectroCo:BaseUrl", url + "/electroco/");
             builder.UseSetting("Billers:ElectroCo:SigningSecret", TestApp.ElectroCoSecret);
             builder.UseSetting("Billers:TimeoutSeconds", "1");
@@ -56,11 +57,8 @@ public class ReliabilityTests : IClassFixture<WebApplicationFactory<Program>>
 
     private async Task<JsonElement> PayAsync(string meter)
     {
-        var account = await (await _client.PostAsJsonAsync("/api/accounts",
-            new { fullName = "Test", phoneNumber = "01" + Random.Shared.NextInt64(100_000_000, 999_999_999) })).Content.ReadFromJsonAsync<JsonElement>();
-
-        await _client.PostAsJsonAsync($"/api/wallets/{account.GetProperty("walletId").GetGuid()}/top-ups",
-            new { amount = 1000m, method = "SIMULATED_CARD" });
+        var (customerId, walletId, _) = await TestApp.RegisterCustomerAsync(_client);
+        await TestApp.TopUpAsync(_client, customerId, walletId, 1000m);
 
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/payments")
         {
@@ -72,7 +70,7 @@ public class ReliabilityTests : IClassFixture<WebApplicationFactory<Program>>
             }),
         };
 
-        request.Headers.Add("X-Actor-Id", account.GetProperty("userId").GetGuid().ToString());
+        TestApp.Authorize(request, customerId);
         request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
 
         return await (await _client.SendAsync(request)).Content.ReadFromJsonAsync<JsonElement>();

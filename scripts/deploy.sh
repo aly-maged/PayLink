@@ -5,7 +5,8 @@ set -euo pipefail
 
 : "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}"
 : "${IMAGE_TAG:?IMAGE_TAG must be set, for example the commit SHA}"
-export POSTGRES_PASSWORD IMAGE_TAG
+: "${PAYLINK_JWT_SECRET:?PAYLINK_JWT_SECRET must be set (openssl rand -base64 48)}"
+export POSTGRES_PASSWORD IMAGE_TAG PAYLINK_JWT_SECRET
 HEALTH_URL="${HEALTH_URL:-http://localhost:5100/health}"
 
 previous="$(docker inspect --format '{{.Config.Image}}' paylink-api 2>/dev/null || true)"

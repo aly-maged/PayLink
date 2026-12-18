@@ -16,22 +16,57 @@ Compose starts RabbitMQ (management UI http://localhost:15672, user `paylink`, p
 - The default password is a local-development value. To change it, copy `.env.example` to `.env` and edit it before `docker compose up`.
 - Start over with an empty database: `docker compose down -v`
 
+## Run the API with `dotnet run` (without the api container)
+
+The API needs PostgreSQL on `localhost:5432`. If it is not running you will see `Failed to connect to 127.0.0.1:5432 ... Connection refused`. Start the database first:
+
+```powershell
+.\run-local.ps1          # Postgres + migrations in Docker, mock billers and the API with dotnet
+```
+
+or by hand: `docker compose up -d --wait postgres migrate`, then `dotnet run --project src/PayLink.Api --launch-profile http`. Do not run this together with `docker compose up` (the compose `api` container uses the same port 5100). The Development connection string is in `src/PayLink.Api/appsettings.Development.json`.
+
+## Authentication and roles
+
+Every endpoint except `GET /api/billers`, `POST /api/auth/register`, `POST /api/auth/login` and the TopUpNet callback (which has its own shared token) needs `Authorization: Bearer <token>`. The `X-Actor-Id` header used earlier no longer exists.
+
+First-time setup (the API refuses to start without a JWT secret and creates no default accounts):
+
+```bash
+cp .env.example .env
+# edit .env: set PAYLINK_JWT_SECRET (openssl rand -base64 48), PAYLINK_ADMIN_EMAIL and PAYLINK_ADMIN_PASSWORD
+docker compose up --build
+```
+
+The bootstrap administrator is created once, only while no active administrator exists, and must change the password at first sign-in. After that the admin creates `SUPPORT`, `ADMIN` and `AGENT` accounts with `POST /api/admin/staff` (a temporary password is returned once if none is supplied). Customers register themselves with `POST /api/auth/register` and start as **Basic** (5,000 EGP/day); an admin approves an upgrade to **Verified** (30,000 EGP/day).
+
+| Role | Can do |
+|---|---|
+| Customer | own profile, wallet, ledger, top-up (simulated card), inquiry, pay, request Verified |
+| Agent | own wallet, cash top-ups for customers |
+| Support | payment lookup, customer search, block/unblock, reconciliation |
+| Admin | everything administrative: staff, customers and verification, billers and services |
+
+Login is rate limited per IP (`Auth:RateLimitPerMinute`, default 20) and an account locks for 15 minutes after 5 consecutive failures. Logging out, disabling an account or changing a password revokes earlier tokens. Audit and ledger rows are append-only (enforced by database triggers).
+
 ## Endpoints
 
 | Area | Endpoints |
 |---|---|
-| Accounts and wallet | `POST /api/accounts`, `GET /api/wallets/{id}`, `POST /api/wallets/{id}/top-ups`, `GET /api/wallets/{id}/ledger` |
+| Authentication | `POST /api/auth/register`, `/login`, `/logout`, `/change-password`; `GET /api/auth/me` |
+| Wallet | `GET /api/me/wallet`, `GET /api/wallets/{id}` and `/ledger` (owner, support or admin), `POST /api/wallets/{id}/top-ups` |
+| Customer self-service | `POST/GET /api/me/verification-requests` |
+| Staff (admin) | `GET/POST /api/admin/staff`, `PUT /api/admin/staff/{id}` |
+| Customers (admin, support read) | `GET /api/admin/customers[?search=]`, `GET /api/admin/customers/{id}`, `PUT /api/admin/customers/{id}/verification`, `GET /api/admin/verification-requests`, `POST .../{id}/approve` and `/reject` |
 | Biller catalog (customer) | `GET /api/billers`, `GET /api/billers/{id}` |
 | Biller catalog (admin) | `GET/POST /api/admin/billers`, `PUT /api/admin/billers/{id}`, `POST /api/admin/billers/{id}/disable` and `/enable`, `POST /api/admin/billers/{id}/services`, `PUT /api/admin/services/{id}`, `POST /api/admin/services/{id}/disable` and `/enable` |
-| Payments | `POST /api/bills/inquiry`, `POST /api/payments` (headers `X-Actor-Id`, `Idempotency-Key`), `GET /api/payments/{id}`, `POST /api/callbacks/topupnet` |
+| Payments | `POST /api/bills/inquiry`, `POST /api/payments` (header `Idempotency-Key`), `GET /api/payments/{id}`, `POST /api/callbacks/topupnet` |
 | Support | `GET /api/support/payments/{reference}`, `POST /api/support/accounts/{userId}/block` and `/unblock` |
 | Reconciliation (support) | `POST /api/support/reconciliation/runs?billerCode=&businessDate=`, `GET /api/support/reconciliation/runs/{id}` |
 
-OpenAPI document: `GET /openapi/v1.json`. Support endpoints use the seeded user `00000000-0000-0000-0000-0000000000a2`.
+OpenAPI document: `GET /openapi/v1.json`.
 
 To make a mock biller fail on purpose, use a meter, account or phone number ending in `000` (refused) or `999` (slower than the 10 s timeout).
-
-Admin endpoints need the header `X-Actor-Id: <id of a user with role ADMIN>`. Migration 002 seeds one admin, `00000000-0000-0000-0000-0000000000a1`, plus the billers ElectroCo, AquaCo, TopUpNet (active) and NetCo (disabled). This header is a development stand-in for authentication: do not expose the API publicly.
 
 ## Develop and test
 
@@ -66,10 +101,11 @@ Settings: `Recovery:StuckAfterSeconds`, `Recovery:RetryAfterSeconds`, `Notificat
 The request body is the CSV file. Header `reference,amount,status`; the amount is the bill amount without the PayLink fee; status is `SETTLED` or `FAILED`. At most 1,000,000 bytes and 10,000 records.
 
 ```bash
+# SUPPORT_TOKEN: accessToken from POST /api/auth/login for a Support account
 printf 'reference,amount,status\nPL-<reference of a payment>,100.00,SETTLED\n' > settlement.csv
 curl -i -X POST "localhost:5100/api/support/reconciliation/runs?billerCode=ELECTROCO&businessDate=$(date +%F)" \
-  -H "X-Actor-Id: 00000000-0000-0000-0000-0000000000a2" -H "Content-Type: text/csv" --data-binary @settlement.csv
-curl "localhost:5100/api/support/reconciliation/runs/<id>" -H "X-Actor-Id: 00000000-0000-0000-0000-0000000000a2"
+  -H "Authorization: Bearer $SUPPORT_TOKEN" -H "Content-Type: text/csv" --data-binary @settlement.csv
+curl "localhost:5100/api/support/reconciliation/runs/<id>" -H "Authorization: Bearer $SUPPORT_TOKEN"
 ```
 
 Submission answers `202` with the run id; the report is `PENDING` until the consumer finishes. The same content for the same biller answers `409`. Difference types: `SETTLED_BUT_FAILED`, `STATUS_MISMATCH`, `AMOUNT_MISMATCH`, `UNKNOWN_TO_PAYLINK` (not a payment of this biller) and `MISSING_FROM_FILE` (completed on the business date, Cairo time, but not listed in this file). Reconciliation never changes a payment or moves money.

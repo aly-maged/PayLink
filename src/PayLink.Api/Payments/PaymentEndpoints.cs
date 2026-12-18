@@ -12,8 +12,12 @@ public static class PaymentEndpoints
     {
         var api = app.MapGroup("/api").WithTags("Payments");
 
-        api.MapPost("/bills/inquiry", (InquiryRequest body, PaymentService payments, CancellationToken ct) =>
-            RunAsync(async () => Results.Ok(await payments.InquireAsync(body, ct))));
+        api.MapPost("/bills/inquiry", (InquiryRequest body, HttpRequest http, ActorService actors, PaymentService payments, CancellationToken ct) =>
+            RunAsync(async () =>
+            {
+                var actor = await actors.RequireAnyRoleAsync(http, ct, ActorService.Customer, ActorService.Agent);
+                return actor.Error ?? Results.Ok(await payments.InquireAsync(body, ct));
+            }));
 
         api.MapPost("/payments", (PayRequest body, HttpRequest http, ActorService actors, PaymentService payments, CancellationToken ct) =>
             RunAsync(async () =>
