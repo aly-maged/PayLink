@@ -93,3 +93,30 @@ jobs:
         with:
           name: coverage-report
           path: coverage/report
+
+      - name: Build Docker images
+        run: |
+          docker build -f src/PayLink.Api/Dockerfile -t paylink-api:${{ github.sha }} .
+          docker build -f mocks/PayLink.MockBillers/Dockerfile -t paylink-mock-billers:${{ github.sha }} .
+
+  # Runs only on main, on a self-hosted runner installed on the machine that hosts the stack.
+  # Setup: docs/deployment.md. Required repository secrets: POSTGRES_PASSWORD, PAYLINK_JWT_SECRET,
+  # RABBITMQ_PASSWORD, ELECTROCO_SIGNING_SECRET, TOPUPNET_CALLBACK_TOKEN; optional PAYLINK_ADMIN_EMAIL / PAYLINK_ADMIN_PASSWORD
+  # (first administrator, used only while no admin exists).
+  deploy:
+    needs: build-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy the stack, check health, roll back on failure
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          PAYLINK_JWT_SECRET: ${{ secrets.PAYLINK_JWT_SECRET }}
+          RABBITMQ_PASSWORD: ${{ secrets.RABBITMQ_PASSWORD }}
+          ELECTROCO_SIGNING_SECRET: ${{ secrets.ELECTROCO_SIGNING_SECRET }}
+          TOPUPNET_CALLBACK_TOKEN: ${{ secrets.TOPUPNET_CALLBACK_TOKEN }}
+          PAYLINK_ADMIN_EMAIL: ${{ secrets.PAYLINK_ADMIN_EMAIL }}
+          PAYLINK_ADMIN_PASSWORD: ${{ secrets.PAYLINK_ADMIN_PASSWORD }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: bash scripts/deploy.sh

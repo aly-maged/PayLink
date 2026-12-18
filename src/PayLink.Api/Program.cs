@@ -1,3 +1,5 @@
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.RateLimiting;
 using Npgsql;
 using PayLink.Api;
 using PayLink.Api.Billers;
@@ -12,11 +14,28 @@ using PayLink.Api.Wallets;
 var builder = WebApplication.CreateBuilder(args);
 
 var connectionString = builder.Configuration.GetConnectionString("PayLink")
-    ?? "Host=localhost;Port=5432;Database=paylink;Username=paylink_user;Password=change-me";
+    ?? "Host=localhost;Port=5432;Database=paylink;Username=paylink_user;Password=change-me-local-only";
 
 builder.Services.AddSingleton(NpgsqlDataSource.Create(connectionString));
 builder.Services.AddScoped<WalletService>();
+builder.Services.AddSingleton<TokenService>();
 builder.Services.AddScoped<ActorService>();
+builder.Services.AddScoped<AuthService>();
+builder.Services.AddScoped<VerificationService>();
+builder.Services.AddHostedService<AdminBootstrap>();
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    // Login and registration: a fixed window per client IP, on top of the per-account lockout.
+    options.AddPolicy(AuthEndpoints.RateLimitPolicy, context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = builder.Configuration.GetValue("Auth:RateLimitPerMinute", 20),
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0,
+        }));
+});
 builder.Services.AddScoped<CatalogService>();
 builder.Services.AddScoped<PaymentService>();
 builder.Services.AddBillers();
@@ -36,8 +55,30 @@ builder.Services.AddReconciliationAndMessagingWorkers();
 builder.Services.AddOpenApi();
 
 var app = builder.Build();
+app.UseRateLimiter();
+
+// Shows which database the API really uses (user secrets and environment variables can override appsettings).
+var dbInfo = new NpgsqlConnectionStringBuilder(connectionString);
+app.Logger.LogInformation("Database: {Host}:{Port}/{Database} as {User} (password length {Length})",
+    dbInfo.Host, dbInfo.Port, dbInfo.Database, dbInfo.Username, dbInfo.Password?.Length ?? 0);
 
 app.MapGet("/", () => Results.Ok(new { Message = "PayLink API is running" }));
+
+// Used by docker compose, the deployment script and CI: 200 only when the database answers.
+app.MapGet("/health", async (NpgsqlDataSource dataSource, CancellationToken cancellationToken) =>
+{
+    try
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT 1", connection);
+        await command.ExecuteScalarAsync(cancellationToken);
+        return Results.Ok(new { status = "healthy" });
+    }
+    catch (Exception e) when (e is NpgsqlException or InvalidOperationException or TimeoutException)
+    {
+        return Results.Json(new { status = "unhealthy" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+});
 
 app.MapGet("/db-test", async (NpgsqlDataSource dataSource, CancellationToken cancellationToken) =>
 {
@@ -47,53 +88,8 @@ app.MapGet("/db-test", async (NpgsqlDataSource dataSource, CancellationToken can
     return Results.Ok(new { Message = "Connected successfully!", Database = databaseName });
 });
 
-var accounts = app.MapGroup("/api/accounts").WithTags("Accounts");
-accounts.MapPost("", async (CreateAccountRequest request, WalletService service, CancellationToken cancellationToken) =>
-{
-    try
-    {
-        var result = await service.CreateAccountAsync(request, cancellationToken);
-        return Results.Created($"/api/wallets/{result.WalletId}", result);
-    }
-    catch (ArgumentException exception)
-    {
-        return Results.BadRequest(new { error = exception.Message });
-    }
-    catch (PostgresException exception) when (exception.SqlState == "23505")
-    {
-        return Results.Conflict(new { error = "An account with this phone number already exists." });
-    }
-});
-
-var wallets = app.MapGroup("/api/wallets").WithTags("Wallets");
-wallets.MapGet("/{walletId:guid}", async (Guid walletId, WalletService service, CancellationToken cancellationToken) =>
-{
-    var result = await service.GetBalanceAsync(walletId, cancellationToken);
-    return result is null ? Results.NotFound(new { error = "Wallet was not found." }) : Results.Ok(result);
-});
-
-wallets.MapPost("/{walletId:guid}/top-ups", async (Guid walletId, TopUpRequest request, WalletService service, CancellationToken cancellationToken) =>
-{
-    try
-    {
-        return Results.Ok(await service.TopUpAsync(walletId, request, cancellationToken));
-    }
-    catch (ArgumentException exception)
-    {
-        return Results.BadRequest(new { error = exception.Message });
-    }
-    catch (KeyNotFoundException exception)
-    {
-        return Results.NotFound(new { error = exception.Message });
-    }
-});
-
-wallets.MapGet("/{walletId:guid}/ledger", async (Guid walletId, WalletService service, CancellationToken cancellationToken) =>
-{
-    var result = await service.GetLedgerAsync(walletId, cancellationToken);
-    return result is null ? Results.NotFound(new { error = "Wallet was not found." }) : Results.Ok(result);
-});
-
+app.MapAuthEndpoints();
+app.MapWalletEndpoints();
 app.MapCatalogEndpoints();
 app.MapPaymentEndpoints();
 app.MapReconciliationEndpoints();

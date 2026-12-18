@@ -4,39 +4,21 @@ namespace PayLink.Api.Wallets;
 
 public sealed class WalletService(NpgsqlDataSource dataSource)
 {
-    public async Task<CreateAccountResponse> CreateAccountAsync(CreateAccountRequest request, CancellationToken cancellationToken)
+    /// <summary>The user who owns the wallet, or null when the wallet does not exist or has no owner.</summary>
+    public async Task<Guid?> GetOwnerAsync(Guid walletId, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(request.FullName) || string.IsNullOrWhiteSpace(request.PhoneNumber))
-            throw new ArgumentException("Full name and phone number are required.");
-
-        var userId = Guid.NewGuid();
-        var walletId = Guid.NewGuid();
-
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT user_id FROM wallets WHERE id = @id", connection);
+        command.Parameters.AddWithValue("id", walletId);
+        return await command.ExecuteScalarAsync(cancellationToken) as Guid?;
+    }
 
-        await using (var userCommand = new NpgsqlCommand("""
-            INSERT INTO users (id, role, phone_number, full_name, verification_level)
-            VALUES (@user_id, 'CUSTOMER', @phone, @name, 'BASIC');
-            """, connection, transaction))
-        {
-            userCommand.Parameters.AddWithValue("user_id", userId);
-            userCommand.Parameters.AddWithValue("phone", request.PhoneNumber.Trim());
-            userCommand.Parameters.AddWithValue("name", request.FullName.Trim());
-            await userCommand.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await using (var walletCommand = new NpgsqlCommand("""
-            INSERT INTO wallets (id, user_id, currency) VALUES (@wallet_id, @user_id, 'EGP');
-            """, connection, transaction))
-        {
-            walletCommand.Parameters.AddWithValue("wallet_id", walletId);
-            walletCommand.Parameters.AddWithValue("user_id", userId);
-            await walletCommand.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await transaction.CommitAsync(cancellationToken);
-        return new CreateAccountResponse(userId, walletId, "BASIC");
+    public async Task<Guid?> GetWalletIdForUserAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT id FROM wallets WHERE user_id = @id", connection);
+        command.Parameters.AddWithValue("id", userId);
+        return await command.ExecuteScalarAsync(cancellationToken) as Guid?;
     }
 
     public async Task<WalletBalanceResponse?> GetBalanceAsync(Guid walletId, CancellationToken cancellationToken)

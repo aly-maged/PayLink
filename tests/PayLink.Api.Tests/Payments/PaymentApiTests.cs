@@ -17,7 +17,7 @@ public class PaymentApiTests : IClassFixture<WebApplicationFactory<Program>>
     private const string Electricity = "00000000-0000-0000-0002-000000000001";
     private const string Water = "00000000-0000-0000-0002-000000000002";
     private const string TopUp = "00000000-0000-0000-0002-000000000003";
-    private static readonly Guid Support = Guid.Parse("00000000-0000-0000-0000-0000000000a2");
+    private static readonly Guid Support = TestApp.Support;
     private const string CallbackToken = "test-callback-token";
 
     // One mock biller server for the whole class. It answers "slow" requests after 3 s; the API timeout is 1 s.
@@ -34,6 +34,7 @@ public class PaymentApiTests : IClassFixture<WebApplicationFactory<Program>>
         _client = factory.WithWebHostBuilder(builder =>
         {
             builder.UseSetting("Workers:Enabled", "false");
+            TestApp.ApplyAuthSettings(builder);
             builder.UseSetting("ConnectionStrings:PayLink", RequiresDatabaseFactAttribute.ConnectionString ?? "");
             builder.UseSetting("Billers:ElectroCo:BaseUrl", Mocks.Value + "/electroco/");
             builder.UseSetting("Billers:ElectroCo:SigningSecret", TestApp.ElectroCoSecret);
@@ -45,19 +46,15 @@ public class PaymentApiTests : IClassFixture<WebApplicationFactory<Program>>
 
     private async Task<(Guid User, Guid Wallet)> CustomerAsync(decimal balance)
     {
-        var phone = "01" + Random.Shared.NextInt64(100_000_000, 999_999_999);
-        var account = await JsonAsync(await _client.PostAsJsonAsync("/api/accounts", new { fullName = "Test", phoneNumber = phone }));
-        var user = account.GetProperty("userId").GetGuid();
-        var wallet = account.GetProperty("walletId").GetGuid();
-        if (balance > 0)
-            await _client.PostAsJsonAsync($"/api/wallets/{wallet}/top-ups", new { amount = balance, method = "SIMULATED_CARD" });
+        var (user, wallet, _) = await TestApp.RegisterCustomerAsync(_client);
+        if (balance > 0) await TestApp.TopUpAsync(_client, user, wallet, balance);
         return (user, wallet);
     }
 
     private Task<HttpResponseMessage> SendAsync(HttpMethod method, string url, Guid actor, object? body = null, string? key = null)
     {
         var request = new HttpRequestMessage(method, url);
-        request.Headers.Add("X-Actor-Id", actor.ToString());
+        TestApp.Authorize(request, actor);
         if (key is not null) request.Headers.Add("Idempotency-Key", key);
         if (body is not null) request.Content = JsonContent.Create(body);
         return _client.SendAsync(request);
@@ -79,7 +76,7 @@ public class PaymentApiTests : IClassFixture<WebApplicationFactory<Program>>
 
     private async Task AssertBalanceAsync(Guid wallet, decimal available, decimal held)
     {
-        var balance = await JsonAsync(await _client.GetAsync($"/api/wallets/{wallet}"));
+        var balance = await TestApp.WalletAsync(_client, Support, wallet);
         Assert.Equal(available, balance.GetProperty("availableBalance").GetDecimal());
         Assert.Equal(held, balance.GetProperty("heldBalance").GetDecimal());
     }

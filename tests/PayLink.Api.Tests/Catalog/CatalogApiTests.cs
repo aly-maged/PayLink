@@ -10,7 +10,7 @@ namespace PayLink.Api.Tests.Catalog;
 /// <summary>FR-6 and FR-7 against the real API and database.</summary>
 public class CatalogApiTests : IClassFixture<WebApplicationFactory<Program>>
 {
-    private static readonly Guid SeedAdminId = Guid.Parse("00000000-0000-0000-0000-0000000000a1");
+    private static readonly Guid SeedAdminId = TestApp.Admin; // an active admin created by the test harness with a real password hash
     private readonly WebApplicationFactory<Program> _factory;
 
     public CatalogApiTests(WebApplicationFactory<Program> factory) => _factory = factory;
@@ -19,6 +19,7 @@ public class CatalogApiTests : IClassFixture<WebApplicationFactory<Program>>
         _factory.WithWebHostBuilder(builder =>
         {
             builder.UseSetting("Workers:Enabled", "false");
+            TestApp.ApplyAuthSettings(builder);
             builder.UseSetting("ConnectionStrings:PayLink", RequiresDatabaseFactAttribute.ConnectionString ?? "");
         }).CreateClient();
 
@@ -28,7 +29,7 @@ public class CatalogApiTests : IClassFixture<WebApplicationFactory<Program>>
     {
         var request = new HttpRequestMessage(method, url);
         if (body is not null) request.Content = JsonContent.Create(body);
-        if (actor is not null) request.Headers.Add("X-Actor-Id", actor.Value.ToString());
+        if (actor is not null) TestApp.Authorize(request, actor.Value);
         return await client.SendAsync(request);
     }
 
@@ -58,7 +59,7 @@ public class CatalogApiTests : IClassFixture<WebApplicationFactory<Program>>
     }
 
     [RequiresDatabaseFact]
-    public async Task AdminEndpoint_WithoutActorHeader_Returns401()
+    public async Task AdminEndpoint_WithoutToken_Returns401()
     {
         var response = await SendAsync(CreateClient(), HttpMethod.Get, "/api/admin/billers");
 
@@ -69,9 +70,7 @@ public class CatalogApiTests : IClassFixture<WebApplicationFactory<Program>>
     public async Task AdminEndpoint_AsCustomer_Returns403()
     {
         var client = CreateClient();
-        var phone = "01" + Random.Shared.NextInt64(100_000_000, 999_999_999);
-        var account = await ReadJsonAsync(await SendAsync(client, HttpMethod.Post, "/api/accounts", new { fullName = "Cust", phoneNumber = phone }));
-        var customerId = account.GetProperty("userId").GetGuid();
+        var customerId = (await TestApp.RegisterCustomerAsync(client)).UserId;
 
         var response = await SendAsync(client, HttpMethod.Post, "/api/admin/billers", new { code = NewCode(), name = "X", adapterKey = "xx" }, customerId);
 

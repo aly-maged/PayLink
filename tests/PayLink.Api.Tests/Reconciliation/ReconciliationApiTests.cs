@@ -127,8 +127,8 @@ public class ReconciliationApiTests : IClassFixture<WebApplicationFactory<Progra
     public async Task InvalidFile_IsBadRequest_AndCustomerIsForbidden()
     {
         var invalid = await TestApp.SubmitAsync(_client, "ELECTROCO", QuietDate, "nonsense");
-        var forbidden = await TestApp.SubmitAsync(_client, "ELECTROCO", QuietDate, "nonsense",
-            Guid.Parse("00000000-0000-0000-0000-0000000000a1"));
+        var customer = (await TestApp.RegisterCustomerAsync(_client)).UserId;
+        var forbidden = await TestApp.SubmitAsync(_client, "ELECTROCO", QuietDate, "nonsense", customer);
 
         Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);

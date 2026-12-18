@@ -2,7 +2,7 @@ using System.Net.Http.Json;
 
 namespace PayLink.Api.Notifications;
 
-public sealed record NotificationMessage(Guid Id, string Channel, Guid UserId, string PhoneNumber, string Text);
+public sealed record NotificationMessage(Guid Id, string Channel, Guid UserId, string? PhoneNumber, string Text);
 
 public interface INotificationSender
 {
