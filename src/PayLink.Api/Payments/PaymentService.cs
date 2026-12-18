@@ -25,8 +25,9 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
     IConfiguration configuration, ILogger<PaymentService> logger)
 {
     private const string Select = """
-        SELECT p.id, p.reference, p.customer_id, p.amount, p.fee_amount, p.total_amount, p.status, p.failure_reason
+        SELECT p.id, p.reference, p.customer_id, p.amount, p.fee_amount, p.total_amount, p.status, p.failure_reason, p.agent_id, c.amount
         FROM payments p
+        LEFT JOIN commissions c ON c.payment_id = p.id
         """;
 
     private static readonly TimeZoneInfo Cairo = TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo");
@@ -44,17 +45,28 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
         return new InquiryResponse(service.Id, amount, fee, amount + fee);
     }
 
-    public async Task<(PaymentResponse Payment, bool Created)> PayAsync(Guid customerId, string? key, PayRequest request, CancellationToken ct)
+    public Task<(PaymentResponse Payment, bool Created)> PayAsync(Guid customerId, string? key, PayRequest request, CancellationToken ct) =>
+        PayInternalAsync(customerId, customerId, null, key, request.ServiceId, request.Inputs, request.Amount, ct);
+
+    public Task<(PaymentResponse Payment, bool Created)> PayAsAgentAsync(Guid agentId, string? key, AgentPayRequest request, CancellationToken ct)
+    {
+        if (request.CustomerId == Guid.Empty)
+            throw new PaymentRequestException(400, "CustomerId is required.");
+        return PayInternalAsync(agentId, request.CustomerId, agentId, key, request.ServiceId, request.Inputs, request.Amount, ct);
+    }
+
+    private async Task<(PaymentResponse Payment, bool Created)> PayInternalAsync(
+        Guid requesterId, Guid customerId, Guid? agentId, string? key, Guid serviceId, Dictionary<string, string>? rawInputs, decimal amount, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(key) || key.Length > 120)
             throw new PaymentRequestException(400, "An Idempotency-Key header of at most 120 characters is required.");
-        CheckMoney(request.Amount);
-        var hash = Hash(request);
+        CheckMoney(amount);
+        var hash = Hash(customerId, serviceId, amount, rawInputs);
 
         // A replay returns the original result even if the biller has been disabled since.
-        if (await FindByKeyAsync(customerId, key, hash, ct) is { } replay) return (replay, false);
+        if (await FindByKeyAsync(requesterId, key, hash, ct) is { } replay) return (replay, false);
 
-        var (service, biller, adapter, inputs) = await ResolveAsync(request.ServiceId, request.Inputs, ct);
+        var (service, biller, adapter, inputs) = await ResolveAsync(serviceId, rawInputs, ct);
 
         // D-16: for a biller with a live inquiry (ElectroCo, AquaCo) the payment must equal the bill the biller reports now.
         // Checked before any row, hold or ledger entry exists, so a mismatch or a failed inquiry moves no money.
@@ -63,83 +75,114 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
         {
             var due = await adapter.InquireAsync(inputs, ct)
                 ?? throw new PaymentRequestException(502, $"{biller.Name} could not confirm the bill, so nothing was charged. Try again later.");
-            if (due != request.Amount)
+            if (due != amount)
                 throw new PaymentRequestException(422,
                     string.Create(CultureInfo.InvariantCulture, $"The amount must equal the bill from {biller.Name}: {due:0.00} EGP. Nothing was charged."));
         }
 
         var id = Guid.NewGuid();
         var reference = "PL-" + id.ToString("N").ToUpperInvariant();
-        var who = customerId.ToString();
+        var who = requesterId.ToString();
 
-        bool raced, rejected = false;
+        bool raced = false, rejected = false;
         await using (var connection = await dataSource.OpenConnectionAsync(ct))
         {
-            var fee = await FeeRepository.GetFeeAsync(connection, service.Id, biller.Id, request.Amount, Today(DateTimeOffset.UtcNow), ct);
+            var fee = await FeeRepository.GetFeeAsync(connection, service.Id, biller.Id, amount, Today(DateTimeOffset.UtcNow), ct);
             await using var transaction = await connection.BeginTransactionAsync(ct);
+
+            if (agentId is { } agent)
+            {
+                await using var checkCustomer = new NpgsqlCommand(
+                    "SELECT status FROM users WHERE id = @id AND role = 'CUSTOMER'", connection, transaction);
+                checkCustomer.Parameters.AddWithValue("id", customerId);
+                var customerStatus = await checkCustomer.ExecuteScalarAsync(ct) as string
+                    ?? throw new PaymentRequestException(404, "Customer was not found.");
+                if (customerStatus != "ACTIVE")
+                    throw new PaymentRequestException(422, "This customer account is disabled.");
+
+                await using var checkAgent = new NpgsqlCommand(
+                    "SELECT EXISTS (SELECT 1 FROM wallets WHERE user_id = @agent)", connection, transaction);
+                checkAgent.Parameters.AddWithValue("agent", agent);
+                if (!(bool)(await checkAgent.ExecuteScalarAsync(ct) ?? false))
+                    throw new PaymentRequestException(422, "Agent wallet was not found.");
+            }
+
             var wallet = await WalletLedger.LockWalletAsync(connection, transaction, customerId, ct)
                 ?? throw new PaymentRequestException(404, "Wallet was not found.");
 
             // Check again now that concurrent requests of this account are serialized.
             // Same connection on purpose: asking the pool for a second one while holding the lock can starve it.
             await using (var used = new NpgsqlCommand(
-                "SELECT EXISTS (SELECT 1 FROM idempotency_records WHERE requester_id = @customer AND idempotency_key = @key)", connection, transaction))
+                "SELECT EXISTS (SELECT 1 FROM idempotency_records WHERE requester_id = @requester AND idempotency_key = @key)", connection, transaction))
             {
-                used.Parameters.AddWithValue("customer", customerId);
+                used.Parameters.AddWithValue("requester", requesterId);
                 used.Parameters.AddWithValue("key", key);
                 raced = (bool)(await used.ExecuteScalarAsync(ct))!;
             }
             if (!raced)
             {
-
                 var now = DateTimeOffset.UtcNow;
-                var context = await FraudDataReader.LoadAsync(connection, transaction, customerId, request.Amount,
+                var context = await FraudDataReader.LoadAsync(connection, transaction, customerId, amount,
                     service.MinAmount, service.MaxAmount, now, DayStart(now), configuration.GetValue("Fraud:VelocityWindowSeconds", 60), ct);
                 var rejection = FraudChain.Create(configuration.GetValue("Fraud:VelocityMaxPayments", 5), configuration.GetValue("Fraud:VelocityBlockMinutes", 10))
                     .Check(context);
-                var total = request.Amount + fee;
+                var total = amount + fee;
                 if (rejection is null && await WalletLedger.AvailableAsync(connection, transaction, wallet, ct) < total)
                     rejection = new FraudResult("Insufficient funds.");
 
                 await ExecuteAsync(connection, transaction, """
-                    INSERT INTO payments (id, reference, customer_id, service_id, customer_inputs, amount, fee_amount, total_amount, created_at)
-                    VALUES (@id, @reference, @customer, @service, @inputs::jsonb, @amount, @fee, @total, clock_timestamp())
-                    """, ct, ("id", id), ("reference", reference), ("customer", customerId), ("service", service.Id),
-                    ("inputs", JsonSerializer.Serialize(inputs)), ("amount", request.Amount), ("fee", fee), ("total", total));
-                await ExecuteAsync(connection, transaction, """
-                    INSERT INTO idempotency_records (id, requester_id, idempotency_key, request_hash, payment_id)
-                    VALUES (gen_random_uuid(), @customer, @key, @hash, @id)
-                    """, ct, ("customer", customerId), ("key", key), ("hash", hash), ("id", id));
-                await EventAsync(connection, transaction, id, "CREATED", null, PaymentStatus.Initiated, null, ct);
+                    INSERT INTO payments (id, reference, customer_id, agent_id, service_id, customer_inputs, amount, fee_amount, total_amount, created_at)
+                    VALUES (@id, @reference, @customer, @agent, @service, @inputs::jsonb, @amount, @fee, @total, clock_timestamp())
+                    """, ct, ("id", id), ("reference", reference), ("customer", customerId), ("agent", (object?)agentId ?? DBNull.Value),
+                    ("service", service.Id), ("inputs", JsonSerializer.Serialize(inputs)), ("amount", amount), ("fee", fee), ("total", total));
 
-                var payment = new Payment(id);
-                if (rejection is not null)
+                await using var idem = new NpgsqlCommand("""
+                    INSERT INTO idempotency_records (id, requester_id, idempotency_key, request_hash, payment_id)
+                    VALUES (gen_random_uuid(), @requester, @key, @hash, @id)
+                    ON CONFLICT (requester_id, idempotency_key) DO NOTHING
+                    """, connection, transaction);
+                idem.Parameters.AddWithValue("requester", requesterId);
+                idem.Parameters.AddWithValue("key", key);
+                idem.Parameters.AddWithValue("hash", hash);
+                idem.Parameters.AddWithValue("id", id);
+                if (await idem.ExecuteNonQueryAsync(ct) == 0)
                 {
-                    await MoveAsync(connection, transaction, payment, PaymentTrigger.RejectedByFraudOrFunds, rejection.Reason, ct);
-                    if (rejection.BlockUntil is { } until)
-                    {
-                        await WalletLedger.SetBlockedUntilAsync(connection, transaction, customerId, until, ct);
-                        await AuditWriter.WriteAsync(connection, transaction, "FRAUD_CHECKS", "ACCOUNT_BLOCKED", "User", customerId, rejection.Reason, ct);
-                    }
+                    await transaction.RollbackAsync(ct);
+                    raced = true;
                 }
                 else
                 {
-                    await WalletLedger.HoldAsync(connection, transaction, wallet, id, total, who, ct);
-                    await MoveAsync(connection, transaction, payment, PaymentTrigger.FundsHeld, null, ct);
-                    // Recorded before the call: after a crash the payment counts as sent, never as safe to refund.
-                    await MoveAsync(connection, transaction, payment, PaymentTrigger.SentToBiller, null, ct);
-                }
+                    await EventAsync(connection, transaction, id, "CREATED", null, PaymentStatus.Initiated, null, ct);
 
-                await transaction.CommitAsync(ct);
-                rejected = rejection is not null;
+                    var payment = new Payment(id);
+                    if (rejection is not null)
+                    {
+                        await MoveAsync(connection, transaction, payment, PaymentTrigger.RejectedByFraudOrFunds, rejection.Reason, ct);
+                        if (rejection.BlockUntil is { } until)
+                        {
+                            await WalletLedger.SetBlockedUntilAsync(connection, transaction, customerId, until, ct);
+                            await AuditWriter.WriteAsync(connection, transaction, "FRAUD_CHECKS", "ACCOUNT_BLOCKED", "User", customerId, rejection.Reason, ct);
+                        }
+                    }
+                    else
+                    {
+                        await WalletLedger.HoldAsync(connection, transaction, wallet, id, total, who, ct);
+                        await MoveAsync(connection, transaction, payment, PaymentTrigger.FundsHeld, null, ct);
+                        // Recorded before the call: after a crash the payment counts as sent, never as safe to refund.
+                        await MoveAsync(connection, transaction, payment, PaymentTrigger.SentToBiller, null, ct);
+                    }
+
+                    await transaction.CommitAsync(ct);
+                    rejected = rejection is not null;
+                }
             }
         }
 
-        if (raced) return ((await FindByKeyAsync(customerId, key, hash, ct))!, false);
+        if (raced) return ((await FindByKeyAsync(requesterId, key, hash, ct))!, false);
         if (rejected) return ((await GetAsync(id, ct))!, true);
 
         // From here on a disconnecting client must not interrupt the money flow.
-        var result = await adapter.PayAsync(new BillerPayment(reference, inputs, request.Amount), CancellationToken.None);
+        var result = await adapter.PayAsync(new BillerPayment(reference, inputs, amount), CancellationToken.None);
         await ApplyResultAsync(id, result, adapter.Key, CancellationToken.None);
         return ((await GetAsync(id, CancellationToken.None))!, true);
     }
@@ -155,8 +198,9 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
         PaymentStatus status;
         decimal total, fee;
         Guid wallet;
+        Guid? agentId;
         await using (var command = new NpgsqlCommand("""
-            SELECT p.status, p.total_amount, p.fee_amount, w.id
+            SELECT p.status, p.total_amount, p.fee_amount, w.id, p.agent_id
             FROM payments p JOIN wallets w ON w.user_id = p.customer_id
             WHERE p.id = @id FOR UPDATE OF p
             """, connection, transaction))
@@ -168,7 +212,12 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
                 logger.LogWarning("Ignored {Outcome} from {Source}: payment {Payment} does not exist", result.Outcome, source, paymentId);
                 return;
             }
-            (status, total, fee, wallet) = (PaymentStatusNames.FromDb(reader.GetString(0)), reader.GetDecimal(1), reader.GetDecimal(2), reader.GetGuid(3));
+            (status, total, fee, wallet, agentId) = (
+                PaymentStatusNames.FromDb(reader.GetString(0)),
+                reader.GetDecimal(1),
+                reader.GetDecimal(2),
+                reader.GetGuid(3),
+                reader.IsDBNull(4) ? (Guid?)null : reader.GetGuid(4));
         }
 
         var unknown = status == PaymentStatus.Unknown;
@@ -195,6 +244,22 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
         if (payment.Status == PaymentStatus.Completed)
         {
             await WalletLedger.CaptureAsync(connection, transaction, wallet, paymentId, total, fee, source, ct);
+            if (agentId is { } agent)
+            {
+                var rate = configuration.GetValue("Fees:AgentCommissionRate", FeeCalculator.DefaultAgentCommissionRate);
+                var commission = FeeCalculator.CalculateCommission(fee, rate);
+                await using var insertCommission = new NpgsqlCommand("""
+                    INSERT INTO commissions (id, payment_id, agent_id, rate, amount)
+                    VALUES (gen_random_uuid(), @payment, @agent, @rate, @amount)
+                    ON CONFLICT (payment_id) DO NOTHING
+                    """, connection, transaction);
+                insertCommission.Parameters.AddWithValue("payment", paymentId);
+                insertCommission.Parameters.AddWithValue("agent", agent);
+                insertCommission.Parameters.AddWithValue("rate", rate);
+                insertCommission.Parameters.AddWithValue("amount", commission);
+                if (await insertCommission.ExecuteNonQueryAsync(ct) == 1 && commission > 0m)
+                    await WalletLedger.CreditCommissionAsync(connection, transaction, agent, paymentId, commission, source, ct);
+            }
             await NotificationOutbox.EnqueueAsync(connection, transaction, paymentId, NotificationOutbox.Completed,
                 MessagingSettings.Enabled(configuration), ct);
         }
@@ -217,6 +282,36 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
         }
 
         await transaction.CommitAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<AgentPaymentSummaryResponse>> ListAgentPaymentsAsync(Guid agentId, int limit, CancellationToken ct)
+    {
+        limit = Math.Clamp(limit, 1, 100);
+        await using var connection = await dataSource.OpenConnectionAsync(ct);
+        await using var command = new NpgsqlCommand("""
+            SELECT p.id, p.reference, p.customer_id, u.full_name, b.name || ' · ' || s.name,
+                   p.amount, p.fee_amount, p.total_amount, c.amount, p.status, p.failure_reason, p.created_at
+            FROM payments p
+            JOIN users u ON u.id = p.customer_id
+            JOIN biller_services s ON s.id = p.service_id
+            JOIN billers b ON b.id = s.biller_id
+            LEFT JOIN commissions c ON c.payment_id = p.id
+            WHERE p.agent_id = @agent
+            ORDER BY p.created_at DESC
+            LIMIT @limit
+            """, connection);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("limit", limit);
+        await using var r = await command.ExecuteReaderAsync(ct);
+        var list = new List<AgentPaymentSummaryResponse>();
+        while (await r.ReadAsync(ct))
+            list.Add(new AgentPaymentSummaryResponse(
+                r.GetGuid(0), r.GetString(1), r.GetGuid(2), r.GetString(3), r.GetString(4),
+                r.GetDecimal(5), r.GetDecimal(6), r.GetDecimal(7),
+                r.IsDBNull(8) ? null : r.GetDecimal(8),
+                r.GetString(9), r.IsDBNull(10) ? null : r.GetString(10),
+                r.GetFieldValue<DateTimeOffset>(11)));
+        return list;
     }
 
     public Task<PaymentResponse?> GetAsync(Guid id, CancellationToken ct) => ReadOneAsync($"{Select} WHERE p.id = @value", id, ct);
@@ -339,7 +434,9 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
             _ => "Your payment is being processed. The money stays held until the biller answers.",
         };
         return new PaymentResponse(reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetDecimal(3),
-            reader.GetDecimal(4), reader.GetDecimal(5), status, reason, message);
+            reader.GetDecimal(4), reader.GetDecimal(5), status, reason, message,
+            reader.IsDBNull(8) ? null : reader.GetGuid(8),
+            reader.IsDBNull(9) ? null : reader.GetDecimal(9));
     }
 
     private static void CheckMoney(decimal amount)
@@ -348,10 +445,10 @@ public sealed class PaymentService(NpgsqlDataSource dataSource, CatalogService c
             throw new PaymentRequestException(400, "Amount must be positive with at most two decimal places.");
     }
 
-    private static string Hash(PayRequest request)
+    private static string Hash(Guid customerId, Guid serviceId, decimal amount, Dictionary<string, string>? rawInputs)
     {
-        var inputs = new SortedDictionary<string, string>(request.Inputs ?? [], StringComparer.Ordinal);
-        var text = $"{request.ServiceId}|{request.Amount.ToString("0.00", CultureInfo.InvariantCulture)}|{JsonSerializer.Serialize(inputs)}";
+        var inputs = new SortedDictionary<string, string>(rawInputs ?? [], StringComparer.Ordinal);
+        var text = $"{customerId}|{serviceId}|{amount.ToString("0.00", CultureInfo.InvariantCulture)}|{JsonSerializer.Serialize(inputs)}";
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
     }
 

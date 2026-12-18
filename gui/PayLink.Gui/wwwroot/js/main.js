@@ -9,6 +9,8 @@ import * as refunds from './views/refunds.js';
 import * as supportViews from './views/support.js';
 import * as adminViews from './views/admin.js';
 import * as adminPeople from './views/adminPeople.js';
+import * as adminConfig from './views/adminConfig.js';
+import * as adminReports from './views/adminReports.js';
 import * as agentView from './views/agent.js';
 
 const ROUTES = {
@@ -20,14 +22,18 @@ const ROUTES = {
   ],
   SUPPORT: [
     { path: 'payments', label: 'Payment lookup', icon: 'search', view: supportViews.lookup },
+    { path: 'refund-requests', label: 'Refund requests', icon: 'undo', view: supportViews.refunds },
     { path: 'notifications', label: 'Notifications', icon: 'bell', view: supportViews.notifications },
     { path: 'accounts', label: 'Accounts', icon: 'users', view: supportViews.accounts },
     { path: 'reconciliation', label: 'Reconciliation', icon: 'scale', view: supportViews.reconciliation },
   ],
   ADMIN: [
+    { path: 'stats', label: 'Daily statistics', icon: 'home', view: { render: adminReports.stats } },
     { path: 'billers', label: 'Billers & services', icon: 'building', view: adminViews },
+    { path: 'config', label: 'Fees & limits', icon: 'scale', view: adminConfig },
     { path: 'staff', label: 'Staff', icon: 'users', view: { render: adminPeople.staff } },
     { path: 'customers', label: 'Customers', icon: 'users', view: { render: adminPeople.customers } },
+    { path: 'audit', label: 'Audit logs', icon: 'shield', view: { render: adminReports.auditLogs } },
   ],
   AGENT: [
     { path: 'agent', label: 'Agent desk', icon: 'send', view: agentView },

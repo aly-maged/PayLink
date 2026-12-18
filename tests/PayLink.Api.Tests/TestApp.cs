@@ -14,6 +14,8 @@ using PayLink.Api.Notifications;
 using PayLink.Api.Security;
 using PayLink.MockBillers;
 
+[assembly: CollectionBehavior(DisableTestParallelization = true)]
+
 namespace PayLink.Api.Tests;
 
 public sealed class RecordingSender : INotificationSender

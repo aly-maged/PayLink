@@ -33,11 +33,40 @@ public static class PaymentEndpoints
 
         api.MapGet("/payments/{id:guid}", async (Guid id, HttpRequest http, ActorService actors, PaymentService payments, CancellationToken ct) =>
         {
-            var actor = await actors.RequireRoleAsync(http, "CUSTOMER", ct);
+            var actor = await actors.RequireAnyRoleAsync(http, ct, ActorService.Customer, ActorService.Agent);
             if (actor.Error is not null) return actor.Error;
             var payment = await payments.GetAsync(id, ct);
-            return payment?.CustomerId == actor.ActorId ? Results.Ok(payment) : Results.NotFound(new { error = "Payment was not found." });
+            if (payment is null) return Results.NotFound(new { error = "Payment was not found." });
+            var allowed = actor.Role == ActorService.Customer
+                ? payment.CustomerId == actor.ActorId
+                : payment.AgentId == actor.ActorId;
+            return allowed ? Results.Ok(payment) : Results.NotFound(new { error = "Payment was not found." });
         });
+
+        api.MapPost("/agent/payments", (AgentPayRequest? body, HttpRequest http, ActorService actors, PaymentService payments, CancellationToken ct) =>
+            RunAsync(async () =>
+            {
+                var actor = await actors.RequireRoleAsync(http, ActorService.Agent, ct);
+                if (actor.Error is not null) return actor.Error;
+                if (body is null) return Results.BadRequest(new { error = "A JSON request body is required." });
+                var (payment, created) = await payments.PayAsAgentAsync(actor.ActorId!.Value, http.Headers["Idempotency-Key"], body, ct);
+                return created ? Results.Created($"/api/payments/{payment.Id}", payment) : Results.Ok(payment);
+            })).WithSummary("AGENT only. Pays a bill on behalf of a customer (debits customer wallet, credits 40% commission to agent on completion).");
+
+        api.MapGet("/agent/payments", async (int? limit, HttpRequest http, ActorService actors, PaymentService payments, CancellationToken ct) =>
+        {
+            var actor = await actors.RequireRoleAsync(http, ActorService.Agent, ct);
+            if (actor.Error is not null) return actor.Error;
+            return Results.Ok(await payments.ListAgentPaymentsAsync(actor.ActorId!.Value, limit ?? 50, ct));
+        }).WithSummary("AGENT only. Lists payments made by this agent and commissions earned.");
+
+        api.MapGet("/agent/customers", async (string? search, int? limit, HttpRequest http, ActorService actors, VerificationService verification, CancellationToken ct) =>
+        {
+            var actor = await actors.RequireRoleAsync(http, ActorService.Agent, ct);
+            if (actor.Error is not null) return actor.Error;
+            var all = await verification.SearchCustomersAsync(search, limit ?? 30, ct);
+            return Results.Ok(all.Where(c => c.Status == "ACTIVE").ToList());
+        }).WithSummary("AGENT only. Search active customers to assist with cash top-ups or bill payments.");
 
         api.MapPost("/callbacks/topupnet", async (TopUpNetCallback body, HttpRequest http, TopUpNetAdapter adapter, PaymentService payments, CancellationToken ct) =>
         {

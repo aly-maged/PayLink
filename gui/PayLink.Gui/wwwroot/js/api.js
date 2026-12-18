@@ -75,6 +75,16 @@ export const payments = {
   pay: (serviceId, inputs, amount, idempotencyKey) =>
     request('POST', '/payments', { body: { serviceId, inputs, amount }, headers: { 'Idempotency-Key': idempotencyKey } }),
   get: (id) => request('GET', `/payments/${enc(id)}`),
+  requestRefund: (paymentId, reason) => request('POST', `/payments/${enc(paymentId)}/refund-requests`, { body: { reason } }),
+  myRefundRequests: () => request('GET', '/me/refund-requests'),
+};
+
+// ---- agent ----
+export const agent = {
+  customers: (search) => request('GET', `/agent/customers${search ? `?search=${enc(search)}` : ''}`),
+  pay: (customerId, serviceId, inputs, amount, idempotencyKey) =>
+    request('POST', '/agent/payments', { body: { customerId, serviceId, inputs, amount }, headers: { 'Idempotency-Key': idempotencyKey } }),
+  payments: () => request('GET', '/agent/payments'),
 };
 
 // ---- support ----
@@ -86,6 +96,9 @@ export const support = {
     request('POST', `/support/reconciliation/runs?billerCode=${enc(billerCode)}&businessDate=${enc(businessDate)}`,
       { rawBody: csvText, headers: { 'Content-Type': 'text/csv' } }),
   reconciliation: (runId) => request('GET', `/support/reconciliation/runs/${enc(runId)}`),
+  refundRequests: (status = 'PENDING') => request('GET', `/support/refund-requests${status ? `?status=${enc(status)}` : ''}`),
+  approveRefund: (id, reason) => request('POST', `/support/refund-requests/${enc(id)}/approve`, { body: { reason } }),
+  rejectRefund: (id, reason) => request('POST', `/support/refund-requests/${enc(id)}/reject`, { body: { reason } }),
 };
 
 // ---- admin ----
@@ -97,6 +110,21 @@ export const admin = {
   createService: (billerId, s) => request('POST', `/admin/billers/${enc(billerId)}/services`, { body: s }),
   updateService: (id, s) => request('PUT', `/admin/services/${enc(id)}`, { body: s }),
   setServiceStatus: (id, active) => request('POST', `/admin/services/${enc(id)}/${active ? 'enable' : 'disable'}`),
+  config: () => request('GET', '/admin/config'),
+  updateLimit: (b) => request('PUT', '/admin/config/limits', { body: b }),
+  updateFeeRule: (serviceId, b) => request('PUT', `/admin/config/fees/${enc(serviceId)}`, { body: b }),
+  createPromotion: (b) => request('POST', '/admin/config/promotions', { body: b }),
+  updatePromotion: (id, b) => request('PUT', `/admin/config/promotions/${enc(id)}`, { body: b }),
+  deletePromotion: (id, reason) => request('DELETE', `/admin/config/promotions/${enc(id)}?reason=${enc(reason)}`),
+  dailyStats: (date) => request('GET', `/admin/stats/daily${date ? `?date=${enc(date)}` : ''}`),
+  auditLogs: (params = {}) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== null && v !== undefined && String(v).trim() !== '') qs.set(k, String(v).trim());
+    }
+    const q = qs.toString();
+    return request('GET', `/admin/audit-logs${q ? `?${q}` : ''}`);
+  },
 };
 
 export const adminPeople = {
