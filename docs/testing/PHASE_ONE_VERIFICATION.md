@@ -24,7 +24,7 @@ Npgsql 10.0.3, xunit 2.9.3 and PostgreSQL 17. **CI or a local run must confirm t
 ## Known gaps in the payment flow
 - A crash between sending to the biller and saving the answer leaves `SENT_TO_BILLER` with money held. No recovery job yet.
 - `next_retry_at` is set, but no worker re-queries Unknown payments (FR-13 is partial).
-- `POST /api/payments` does not check that the amount equals the inquired bill (decision D-16). The mock AquaCo refuses overpayment; partial payment is accepted.
+- D-16 is now enforced: `POST /api/payments` asks ElectroCo or AquaCo for the bill and answers 422 if the amount differs (502 if the biller cannot answer). Nothing is written in either case. TopUpNet has no bill, so its amount is free.
 - `X-Actor-Id` is not authentication.
 
 ## Fixes after the verification run (18 December), **not yet compiled or run**
@@ -35,4 +35,4 @@ No .NET SDK or NuGet access was available, so these were reviewed by hand only. 
 - Hard case 8 has an automated test.
 
 ## Still open
-- Decision D-16 says that for ElectroCo and AquaCo the payment amount is the inquired bill. The code does not enforce it, and many tests rely on that (they pay 10 or 100 EGP against the mock's fixed 350 EGP bill). Enforcing it means making the mock bill depend on the number and rewriting those tests, or changing D-16.
+- Decision D-16 (payment amount = inquired bill) is enforced in `PaymentService.PayAsync`. The mock billers owe 350.00 EGP by default; `POST /test/bills/{number}/{amount}` on the mock sets another bill, and the tests use it (`TestApp.SetBillAsync`).

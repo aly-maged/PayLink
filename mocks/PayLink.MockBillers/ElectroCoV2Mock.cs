@@ -18,7 +18,7 @@ public static class ElectroCoV2Mock
     private const string SignatureHeader = "X-ElectroCo-Signature";
     private const string Prefix = "/electroco/v2";
 
-    public static void Map(WebApplication app, ConcurrentDictionary<string, string> decided, Func<string, Task> delayIfSlow)
+    public static void Map(WebApplication app, ConcurrentDictionary<string, string> decided, Func<string, Task> delayIfSlow, Func<string, decimal> billFor)
     {
         var secret = app.Configuration["ElectroCo:SigningSecret"];
         var skew = TimeSpan.FromSeconds(app.Configuration.GetValue("ElectroCo:MaxClockSkewSeconds", 300));
@@ -27,9 +27,9 @@ public static class ElectroCoV2Mock
         {
             var (error, body) = await VerifyAsync(request, secret, skew);
             if (error is not null) return error;
-            if (!TryString(body!, "subscriber_meter_id", out _)) return BadRequest("subscriber_meter_id is required");
+            if (!TryString(body!, "subscriber_meter_id", out var meterId)) return BadRequest("subscriber_meter_id is required");
 
-            return Results.Ok(new { response_code = "00", amount_due_piasters = 35_000L });
+            return Results.Ok(new { response_code = "00", amount_due_piasters = (long)(billFor(meterId) * 100m) });
         });
 
         app.MapPost($"{Prefix}/payments", async (HttpRequest request) =>

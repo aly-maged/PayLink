@@ -123,6 +123,24 @@ public static class TestApp
         return app.Urls.First();
     });
 
+    /// <summary>Base URL of the shared mock billers that <see cref="Create"/> wires the API to.</summary>
+    public static string MockUrl => Mocks.Value;
+
+    /// <summary>
+    /// A meter or account number nobody else uses and that triggers no failure switch (not 000 or 999 at the end).
+    /// Tests that need a bill of a particular size use one, because the mock's bills are keyed by number.
+    /// </summary>
+    public static string UniqueNumber() => $"{Random.Shared.Next(10_000, 99_999)}{Random.Shared.Next(1, 9)}01";
+
+    /// <summary>Tells a mock biller that this number owes <paramref name="amount"/> (D-16: the payment must equal the bill).</summary>
+    public static async Task SetBillAsync(string mockUrl, string number, decimal amount)
+    {
+        using var http = new HttpClient();
+        var response = await http.PostAsync(
+            $"{mockUrl}/test/bills/{number}/{amount.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}", null);
+        response.EnsureSuccessStatusCode();
+    }
+
     public static WebApplicationFactory<Program> Create(
         WebApplicationFactory<Program> factory,
         Dictionary<string, string>? settings = null,
@@ -153,11 +171,12 @@ public static class TestApp
             }
         });
 
-    /// <summary>Creates a funded customer and pays one bill. A number ending in 000 is refused.</summary>
+    /// <summary>Creates a funded customer and pays one bill (default: the mock's 350.00 EGP bill, D-16). A number ending in 000 is refused.</summary>
     public static async Task<(Guid Id, string Reference, string Status)> PayAsync(
         HttpClient client,
         string service,
-        string number)
+        string number,
+        decimal amount = MockBillerHost.DefaultBill)
     {
         var (customerId, walletId, _) = await RegisterCustomerAsync(client);
         await TopUpAsync(client, customerId, walletId, 1000m);
@@ -169,7 +188,7 @@ public static class TestApp
             Content = JsonContent.Create(new
             {
                 serviceId = service,
-                amount = 100m,
+                amount,
                 inputs = new Dictionary<string, string>
                 {
                     [field] = number

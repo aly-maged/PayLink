@@ -60,6 +60,8 @@ public class PaymentApiTests : IClassFixture<WebApplicationFactory<Program>>
         return _client.SendAsync(request);
     }
 
+    private static string Url => Mocks.Value;
+
     private static object Bill(string service, string number, decimal amount)
     {
         var field = service == Electricity ? "meter_number" : service == Water ? "account_number" : "phone_number";
@@ -173,17 +175,100 @@ public class PaymentApiTests : IClassFixture<WebApplicationFactory<Program>>
         await AssertBalanceAsync(wallet, 647.50m, 352.50m);
     }
 
+    // ---- D-16: for ElectroCo and AquaCo the payment must equal the inquired bill --------------------------------
+
+    [RequiresDatabaseTheory]
+    [InlineData(Electricity, 100.00)]    // below the bill
+    [InlineData(Electricity, 350.01)]    // above the bill
+    [InlineData(Water, 349.99)]
+    [InlineData(Water, 500.00)]
+    public async Task D16_AmountDifferentFromTheBill_IsRejected_AndMovesNoMoney(string service, double amount)
+    {
+        var (user, wallet) = await CustomerAsync(1000m);
+
+        var response = await PayAsync(user, service, "123456", (decimal)amount);
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Contains("350.00", (await JsonAsync(response)).GetProperty("error").GetString());
+        Assert.Equal(0L, await CountAsync("SELECT count(*) FROM payments WHERE customer_id = @id", user));
+        Assert.Equal(0L, await CountAsync("SELECT count(*) FROM idempotency_records WHERE requester_id = @id", user));
+        await AssertBalanceAsync(wallet, 1000m, 0m);
+    }
+
+    [RequiresDatabaseFact]
+    public async Task D16_AMismatchDoesNotUseUpTheIdempotencyKey_SoTheCorrectedRequestCanBeSent()
+    {
+        var (user, wallet) = await CustomerAsync(1000m);
+        var key = Guid.NewGuid().ToString();
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await PayAsync(user, Electricity, "123456", 100m, key)).StatusCode);
+        var corrected = await PayAsync(user, Electricity, "123456", 350m, key);
+
+        Assert.Equal(HttpStatusCode.Created, corrected.StatusCode);
+        Assert.Equal("COMPLETED", Status(await JsonAsync(corrected)));
+        await AssertBalanceAsync(wallet, 647.50m, 0m);
+    }
+
+    [RequiresDatabaseTheory]
+    [InlineData(Electricity, "meter_number")]
+    [InlineData(Water, "account_number")]
+    public async Task D16_ABillOfAnotherSize_IsPaidInFull(string service, string field)
+    {
+        var (user, wallet) = await CustomerAsync(2000m);
+        var number = TestApp.UniqueNumber();
+        await TestApp.SetBillAsync(Url, number, 1234.56m);
+
+        var inquiry = await JsonAsync(await SendAsync(HttpMethod.Post, "/api/bills/inquiry", user,
+            new { serviceId = service, inputs = new Dictionary<string, string> { [field] = number } }));
+        Assert.Equal(1234.56m, inquiry.GetProperty("amount").GetDecimal());
+
+        var payment = await JsonAsync(await PayAsync(user, service, number, 1234.56m));
+
+        Assert.Equal("COMPLETED", Status(payment));
+        await AssertBalanceAsync(wallet, 2000m - 1234.56m - 2.50m, 0m);
+    }
+
+    [RequiresDatabaseFact]
+    public async Task D16_ReplayOfAnEarlierPayment_ReturnsTheOriginal_EvenIfTheBillChangedSince()
+    {
+        var (user, wallet) = await CustomerAsync(2000m);
+        var number = TestApp.UniqueNumber();
+        var key = Guid.NewGuid().ToString();
+        var first = await JsonAsync(await PayAsync(user, Electricity, number, 350m, key));
+        await TestApp.SetBillAsync(Url, number, 400m);
+
+        var replay = await PayAsync(user, Electricity, number, 350m, key);
+
+        Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
+        Assert.Equal(first.GetProperty("id").GetGuid(), (await JsonAsync(replay)).GetProperty("id").GetGuid());
+        await AssertBalanceAsync(wallet, 1647.50m, 0m);
+    }
+
+    [RequiresDatabaseFact]
+    public async Task D16_TopUp_HasNoBill_SoTheCustomerChoosesTheAmount()
+    {
+        var (user, wallet) = await CustomerAsync(500m);
+
+        var payment = await JsonAsync(await PayAsync(user, TopUp, "01012345678", 123.45m));
+
+        Assert.Equal("SENT_TO_BILLER", Status(payment));
+        await AssertBalanceAsync(wallet, 500m - 123.45m - 1.85m, 125.30m); // fee 1.5% of 123.45 = 1.85 (half-up)
+    }
+
     [RequiresDatabaseFact]
     public async Task HardCase3_AquaCoRefuses_HoldIsReleased()
     {
         var (user, wallet) = await CustomerAsync(1000m);
 
-        var payment = await JsonAsync(await PayAsync(user, Water, "123000", 100m));
+        var payment = await JsonAsync(await PayAsync(user, Water, "123000", 350m));
 
-        // FAILED then immediately REFUNDED, as in the brief's transition table. The SMS is covered in ReliabilityTests.
+        // FAILED then immediately REFUNDED, as in the brief's transition table, with a failure SMS queued.
         Assert.Equal("REFUNDED", Status(payment));
         Assert.Contains("AquaCo", payment.GetProperty("failureReason").GetString());
         await AssertBalanceAsync(wallet, 1000m, 0m);
+        Assert.Equal(1L, await CountAsync(
+            "SELECT count(*) FROM notifications WHERE payment_id = @id AND channel = 'SMS' AND template_code = 'PAYMENT_FAILED'",
+            payment.GetProperty("id").GetGuid()));
     }
 
     [RequiresDatabaseFact]
@@ -203,7 +288,8 @@ public class PaymentApiTests : IClassFixture<WebApplicationFactory<Program>>
     {
         var (user, wallet) = await CustomerAsync(20000m);
 
-        var payment = await JsonAsync(await PayAsync(user, Electricity, "123456", 10000.01m));
+        // Mobile top-up has no bill inquiry, so the customer chooses the amount and the single-payment rule is what rejects it.
+        var payment = await JsonAsync(await PayAsync(user, TopUp, "01012345678", 10000.01m));
 
         Assert.Equal("REJECTED", Status(payment));
         Assert.Contains("between", payment.GetProperty("failureReason").GetString());
@@ -243,11 +329,11 @@ public class PaymentApiTests : IClassFixture<WebApplicationFactory<Program>>
     [RequiresDatabaseFact]
     public async Task SixthPaymentWithinAMinute_BlocksTheAccount_AndSupportCanUnblock()
     {
-        var (user, _) = await CustomerAsync(1000m);
+        var (user, _) = await CustomerAsync(3000m);
         for (var i = 0; i < 5; i++)
-            Assert.Equal("COMPLETED", Status(await JsonAsync(await PayAsync(user, Electricity, "123456", 10m))));
+            Assert.Equal("COMPLETED", Status(await JsonAsync(await PayAsync(user, Electricity, "123456", 350m))));
 
-        Assert.Equal("REJECTED", Status(await JsonAsync(await PayAsync(user, Electricity, "123456", 10m))));
+        Assert.Equal("REJECTED", Status(await JsonAsync(await PayAsync(user, Electricity, "123456", 350m))));
 
         var unblock = await SendAsync(HttpMethod.Post, $"/api/support/accounts/{user}/unblock", Support);
         Assert.Equal(HttpStatusCode.NoContent, unblock.StatusCode);
@@ -256,22 +342,22 @@ public class PaymentApiTests : IClassFixture<WebApplicationFactory<Program>>
     [RequiresDatabaseFact]
     public async Task Unblock_ResetsTheVelocityWindow_SoTheNextPaymentIsNotBlockedAgain()
     {
-        var (user, _) = await CustomerAsync(1000m);
+        var (user, _) = await CustomerAsync(3000m);
         for (var i = 0; i < 5; i++)
-            await PayAsync(user, Electricity, "123456", 10m);
-        Assert.Equal("REJECTED", Status(await JsonAsync(await PayAsync(user, Electricity, "123456", 10m))));
+            await PayAsync(user, Electricity, "123456", 350m);
+        Assert.Equal("REJECTED", Status(await JsonAsync(await PayAsync(user, Electricity, "123456", 350m))));
 
         await SendAsync(HttpMethod.Post, $"/api/support/accounts/{user}/unblock", Support);
 
-        Assert.Equal("COMPLETED", Status(await JsonAsync(await PayAsync(user, Electricity, "123456", 10m))));
+        Assert.Equal("COMPLETED", Status(await JsonAsync(await PayAsync(user, Electricity, "123456", 350m))));
     }
 
     [RequiresDatabaseFact]
     public async Task Customer_CannotReadAnotherCustomersPayment()
     {
-        var (owner, _) = await CustomerAsync(100m);
+        var (owner, _) = await CustomerAsync(1000m);
         var (other, _) = await CustomerAsync(0);
-        var payment = await JsonAsync(await PayAsync(owner, Electricity, "123456", 10m));
+        var payment = await JsonAsync(await PayAsync(owner, Electricity, "123456", 350m));
 
         var response = await SendAsync(HttpMethod.Get, $"/api/payments/{payment.GetProperty("id").GetGuid()}", other);
 

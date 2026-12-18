@@ -60,7 +60,7 @@ public class ReconciliationApiTests : IClassFixture<WebApplicationFactory<Progra
         Assert.Equal("REFUNDED", payment.Status);
         var before = await SnapshotAsync(payment.Id);
 
-        var runId = await SubmitAsync(QuietDate, $"reference,amount,status\n{payment.Reference},100.00,SETTLED\n", "AQUACO");
+        var runId = await SubmitAsync(QuietDate, $"reference,amount,status\n{payment.Reference},350.00,SETTLED\n", "AQUACO");
         await ProcessAsync(runId);
 
         var report = await TestApp.ReportAsync(_client, runId);
@@ -79,7 +79,7 @@ public class ReconciliationApiTests : IClassFixture<WebApplicationFactory<Progra
         await TestApp.SqlAsync("UPDATE payments SET status = 'FAILED' WHERE id = @id", payment.Id);
         var before = await SnapshotAsync(payment.Id);
 
-        var runId = await SubmitAsync(QuietDate, $"reference,amount,status\n{payment.Reference},100.00,SETTLED\n");
+        var runId = await SubmitAsync(QuietDate, $"reference,amount,status\n{payment.Reference},350.00,SETTLED\n");
         await ProcessAsync(runId);
 
         Assert.Equal(new[] { "SETTLED_BUT_FAILED" }, Differences(await TestApp.ReportAsync(_client, runId), payment.Reference));
@@ -98,7 +98,7 @@ public class ReconciliationApiTests : IClassFixture<WebApplicationFactory<Progra
             """, missing.Id);
         var unknown = "PL-" + Guid.NewGuid().ToString("N").ToUpperInvariant();
 
-        var runId = await SubmitAsync(date, $"reference,amount,status\n{mismatch.Reference},99.00,SETTLED\n{unknown},5.00,SETTLED\n");
+        var runId = await SubmitAsync(date, $"reference,amount,status\n{mismatch.Reference},349.00,SETTLED\n{unknown},5.00,SETTLED\n");
         await ProcessAsync(runId);
 
         var report = await TestApp.ReportAsync(_client, runId);

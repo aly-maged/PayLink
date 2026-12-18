@@ -334,8 +334,11 @@ public class AuthApiTests : IClassFixture<WebApplicationFactory<Program>>
 
         async Task<string> PayAsync(decimal amount)
         {
+            // D-16: the payment must equal the bill, so each attempt gets its own meter whose bill is exactly this amount.
+            var meter = TestApp.UniqueNumber();
+            await TestApp.SetBillAsync(TestApp.MockUrl, meter, amount);
             var response = await SendAsync(HttpMethod.Post, "/api/payments", TestApp.Token(user),
-                new { serviceId = Electricity, amount, inputs = new Dictionary<string, string> { ["meter_number"] = "123456" } }, Guid.NewGuid().ToString());
+                new { serviceId = Electricity, amount, inputs = new Dictionary<string, string> { ["meter_number"] = meter } }, Guid.NewGuid().ToString());
             return (await JsonAsync(response)).GetProperty("status").GetString()!;
         }
 

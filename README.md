@@ -2,18 +2,31 @@
 
 Bill-payment and wallet backend (ASP.NET Core 9, PostgreSQL 17). Customers pay electricity, water, mobile and internet bills from a wallet; every money movement is a ledger entry.
 
-## Run it (two commands)
+## Run it
+
+Create `.env` from `.env.example` and set `PAYLINK_JWT_SECRET` (the API container refuses to start without a signing secret of at least 32 bytes):
 
 ```bash
 git clone <repository-url> PayLink && cd PayLink
+cp .env.example .env
+# set PAYLINK_JWT_SECRET (e.g. openssl rand -base64 48) in .env
+docker compose up --build
+```
+
+PowerShell equivalent before `docker compose up --build`:
+
+```powershell
+Copy-Item .env.example .env
+# Set PAYLINK_JWT_SECRET in .env (for example 48 random bytes)
 docker compose up --build
 ```
 
 Compose starts RabbitMQ (management UI http://localhost:15672, user `paylink`, password `RABBITMQ_PASSWORD`), PostgreSQL, applies every file in `migrations/` once (the `migrate` service), then starts the API and the mock billers (port 5200).
 
-- API: http://localhost:5100 (`GET /` should answer `PayLink API is running`)
+- API: http://localhost:5100 (`GET /` should answer `PayLink API is running`, `GET /health` checks database readiness)
+- Web GUI: run `dotnet run --project gui/PayLink.Gui` to open http://localhost:5300 (proxies `/api/*` to the API)
 - Database: `localhost:5432`, database `paylink`, user `paylink_user`
-- The default password is a local-development value. To change it, copy `.env.example` to `.env` and edit it before `docker compose up`.
+- The default database/broker passwords are local-development values in `.env.example`. Edit `.env` before `docker compose up` to change them.
 - Start over with an empty database: `docker compose down -v`
 
 ## Run the API with `dotnet run` (without the api container)

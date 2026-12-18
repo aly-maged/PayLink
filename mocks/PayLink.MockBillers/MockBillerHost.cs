@@ -10,6 +10,8 @@ namespace PayLink.MockBillers;
 /// </summary>
 public static class MockBillerHost
 {
+    public const decimal DefaultBill = 350.00m;
+
     public static void Main(string[] args) => Build(args).Run();
 
     public static WebApplication Build(string[] args)
@@ -21,6 +23,18 @@ public static class MockBillerHost
 
         // What each biller decided, by PayLink reference, for the status queries.
         var decided = new ConcurrentDictionary<string, string>();
+
+        // The bill of each meter or account number; every other number owes DefaultBill (350.00 EGP, brief 2.2).
+        // POST /test/bills/{number}/{amount} sets one, so a test can pay a bill of any size (D-16 needs payment = bill).
+        var bills = new ConcurrentDictionary<string, decimal>();
+        decimal BillFor(string number) => bills.GetValueOrDefault(number, DefaultBill);
+        app.MapPost("/test/bills/{number}/{amount}", (string number, string amount) =>
+        {
+            if (!decimal.TryParse(amount, NumberStyles.Number, CultureInfo.InvariantCulture, out var value) || value <= 0 || decimal.Round(value, 2) != value)
+                return Results.BadRequest(new { error = "amount must be positive with at most two decimals" });
+            bills[number] = value;
+            return Results.Ok();
+        });
         string Known(string reference) => decided.GetValueOrDefault(reference, "not_found");
 
         // Notification providers. POST /notifications/sms/down and /up simulate hard case 5.
@@ -44,19 +58,19 @@ public static class MockBillerHost
         app.MapGet("/topupnet/topups/{reference}", (string reference) => Results.Ok(new { status = Known(reference) }));
 
         // ElectroCo v2 (signed requests, piasters): see ElectroCoV2Mock.cs.
-        ElectroCoV2Mock.Map(app, decided, DelayIfSlow);
+        ElectroCoV2Mock.Map(app, decided, DelayIfSlow, BillFor);
 
         app.MapPost("/aquaco/inquiry", async (HttpRequest request) =>
         {
-            await ReadXmlAsync(request);
-            return Xml(new XElement("InquiryResponse", new XElement("DueAmt", "350.00")));
+            var account = (await ReadXmlAsync(request)).Element("AcctNo")!.Value;
+            return Xml(new XElement("InquiryResponse", new XElement("DueAmt", BillFor(account).ToString("0.00", CultureInfo.InvariantCulture))));
         });
         app.MapPost("/aquaco/payments", async (HttpRequest request) =>
         {
             var body = await ReadXmlAsync(request);
             var account = body.Element("AcctNo")!.Value;
             var amount = decimal.Parse(body.Element("Amt")!.Value, CultureInfo.InvariantCulture);
-            var code = account.EndsWith("000") ? "17" : amount > 350.00m ? "51" : "00";
+            var code = account.EndsWith("000") ? "17" : amount > BillFor(account) ? "51" : "00";
             decided[body.Element("TxnRef")!.Value] = code;
             await DelayIfSlow(account);
             return Xml(new XElement("PayResponse", new XElement("ResultCode", code)));
